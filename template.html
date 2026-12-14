@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>서울·경기 청약 공고 모음</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "Malgun Gothic", sans-serif;
+         margin: 0; padding: 16px; line-height: 1.5; }
+  h1 { font-size: 1.4rem; margin: 0 0 4px; }
+  .meta { opacity: .75; font-size: .9rem; margin-bottom: 14px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .controls select, .controls input { padding: 8px; font-size: 1rem; border-radius: 8px;
+         border: 1px solid #8886; background: transparent; color: inherit; }
+  .controls input { flex: 1; min-width: 160px; }
+  table { width: 100%; border-collapse: collapse; font-size: .95rem; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #8884;
+           vertical-align: top; }
+  th { white-space: nowrap; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 999px;
+           border: 1px solid #8888; font-size: .8rem; white-space: nowrap; }
+  .soon { color: #c0392b; font-weight: 700; white-space: nowrap; }
+  a { color: inherit; }
+  .empty { padding: 24px; text-align: center; opacity: .7; }
+  @media (max-width: 640px) { .hide-m { display: none; } }
+</style>
+</head>
+<body>
+<h1>서울·경기 청약 공고 모음</h1>
+<div class="meta" id="meta"></div>
+<div class="controls">
+  <select id="f-org"><option value="">기관 전체</option></select>
+  <select id="f-region"><option value="">지역 전체</option>
+    <option>서울</option><option>경기</option></select>
+  <select id="f-kind"><option value="">유형 전체</option></select>
+  <input id="f-q" type="search" placeholder="공고명 검색">
+</div>
+<table>
+  <thead><tr>
+    <th>기관</th><th>지역</th><th class="hide-m">유형</th><th>공고명</th>
+    <th class="hide-m">게시일</th><th>마감일</th><th class="hide-m">상태</th>
+  </tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<div class="empty" id="empty" hidden>조건에 맞는 공고가 없습니다.</div>
+<script>
+const DATA = __DATA_JSON__;
+const notices = DATA["공고"] || [];
+document.getElementById("meta").textContent =
+  "마지막 수집: " + DATA["수집시각"] + " · 총 " + notices.length + "건 · " +
+  (DATA["소스상태"] || []).map(s => s["소스"] + " " + s["상태"] +
+    (s["수집"] != null ? " " + s["수집"] + "건" : "")).join(" / ");
+
+function fill(id, values) {
+  const sel = document.getElementById(id);
+  [...new Set(values)].sort().forEach(v => {
+    const o = document.createElement("option"); o.textContent = v; sel.appendChild(o);
+  });
+}
+fill("f-org", notices.map(n => n["기관"]));
+fill("f-kind", notices.map(n => n["유형"]));
+
+function daysLeft(deadline) {
+  if (!deadline) return null;
+  const today = new Date(); today.setHours(0,0,0,0);
+  const d = new Date(deadline + "T00:00:00");
+  if (isNaN(d)) return null;
+  return Math.round((d - today) / 86400000);
+}
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function render() {
+  const org = document.getElementById("f-org").value;
+  const region = document.getElementById("f-region").value;
+  const kind = document.getElementById("f-kind").value;
+  const q = document.getElementById("f-q").value.trim();
+  const list = notices.filter(n =>
+    (!org || n["기관"] === org) &&
+    (!region || n["지역"] === region) &&
+    (!kind || n["유형"] === kind) &&
+    (!q || n["공고명"].includes(q)));
+  document.getElementById("rows").innerHTML = list.map(n => {
+    const left = daysLeft(n["마감일"]);
+    const dl = n["마감일"]
+      ? esc(n["마감일"]) + (left !== null && left >= 0 && left <= 3
+          ? ' <span class="soon">마감 임박 D-' + left + "</span>"
+          : left !== null && left >= 0 ? " (D-" + left + ")" : "")
+      : "-";
+    return "<tr><td><span class='badge'>" + esc(n["기관"]) + "</span></td>" +
+      "<td>" + esc(n["지역"]) + "</td>" +
+      "<td class='hide-m'>" + esc(n["유형"]) + "</td>" +
+      "<td><a href='" + esc(n["링크"]) + "' target='_blank' rel='noopener'>" +
+        esc(n["공고명"]) + "</a></td>" +
+      "<td class='hide-m'>" + esc(n["게시일"] || "-") + "</td>" +
+      "<td>" + dl + "</td>" +
+      "<td class='hide-m'>" + esc(n["상태"]) + "</td></tr>";
+  }).join("");
+  document.getElementById("empty").hidden = list.length > 0;
+}
+["f-org","f-region","f-kind","f-q"].forEach(id =>
+  document.getElementById(id).addEventListener("input", render));
+render();
+</script>
+</body>
+</html>
