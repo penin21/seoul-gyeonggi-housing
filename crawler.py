@@ -16,16 +16,17 @@ data/history/YYYY-MM-DD.json (KST) 에 저장하고, 정적 index.html 을 생�
     SH 공고및공지 게시판(모집공고만)에서 마감일을 보완한다.
   - 청약홈 APT 분양 공고 (applyhome.co.kr) — 공급지역=서울/경기로
     나눠 조회하고 페이지를 넘기며 마감 전 공고를 모은다.
-  - 마이홈포털 (myhome.go.kr) — 현재 자동 접속 시 서버가 응답 없이
-    연결을 끊는다(Empty reply). 공공데이터포털 API는 인증키가 필요해
-    쓰지 않는다. 접속이 되면 수집하고, 안 되면 실패로 기록해 건너뛴다.
-    마이홈이 모아 보여주는 LH·GH·SH 공고는 위 소스에서 직접 수집한다.
+  - 마이홈포털 — 공공데이터포털 API(국토교통부_마이홈포털 공공주택
+    모집공고 조회 서비스)로 수집한다. 인증키는 환경변수
+    MYHOME_API_KEY(GitHub Secret)로만 받고 코드에 넣지 않는다.
+    키가 없으면 실패로 기록하고 건너뛴다.
 """
 from __future__ import annotations
 
 import html as html_lib
 import http.client
 import json
+import os
 import re
 import sys
 import time
@@ -99,6 +100,9 @@ def table_rows(page: str) -> list[tuple[str, list[str]]]:
 def norm_date(s: str) -> str:
     """2026.12.14 / 26.12.14 / 2026-12-14 -> 2026-12-14. 실패하면 원본."""
     s = (s or "").strip()
+    m = re.match(r"(\d{4})(\d{2})(\d{2})$", s)  # YYYYMMDD (API 응답)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
     m = re.match(r"(\d{2,4})[.\-/](\d{1,2})[.\-/](\d{1,2})", s)
     if not m:
         return s
@@ -447,23 +451,108 @@ def crawl_applyhome() -> list[dict]:
 
 
 # ---------------------------------------------------------------- 마이홈
-def crawl_myhome() -> list[dict]:
-    # 마이홈포털은 자동 접속 시 서버가 응답 없이 연결을 끊는 상태다
-    # (2026-12-15 확인: 메인/공고목록/모바일 모두 Empty reply).
-    # 공공데이터포털 마이홈 API는 인증키가 필요해 쓰지 않는다.
-    # 접속이 복구되면 공고 목록에서 서울·경기를 수집한다.
-    url = ("https://www.myhome.go.kr/hws/portal/sch/"
-           "selectRsdtRcritNtcListView.do")
-    page = fetch(url, timeout=12, retries=0)
+# 공공데이터포털 "국토교통부_마이홈포털 공공주택 모집공고 조회 서비스"
+# (data.go.kr/data/15108420). 오퍼레이션 rsdtRcritNtcList(공공임대주택
+# 모집공고 조회). 요청 변수: serviceKey(필수), brtcCode(광역시도 코드,
+# 서울 11 / 경기 41), signguCode, numOfRows, pageNo, suplyTy(공급유형),
+# lfstsTyAt(전세형 여부), bassMtRntchrgSe(월임대료 구분).
+# 인증키는 환경변수 MYHOME_API_KEY로만 받는다(GitHub Secret).
+MYHOME_API = "https://apis.data.go.kr/1613000/HWSPR02/rsdtRcritNtcList"
+MYHOME_REGIONS = {"11": "서울", "41": "경기"}
+MYHOME_LIST_URL = ("https://www.myhome.go.kr/hws/portal/sch/"
+                   "selectRsdtRcritNtcListView.do")
+
+
+def _first(item: dict, keys: tuple[str, ...]) -> str:
+    for k in keys:
+        v = item.get(k)
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
+
+
+def _myhome_items(payload) -> list[dict]:
+    """공공데이터포털 표준 응답에서 공고 항목 목록을 꺼낸다."""
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if not isinstance(payload, dict):
+        return []
+    # 오류 응답이면 메시지를 올려 실패로 기록한다(키는 포함되지 않는다).
+    header = ((payload.get("response") or {}).get("header")
+              or payload.get("header") or {})
+    code = str(header.get("resultCode", "")).strip()
+    if code and code not in ("00", "0", "000", "NORMAL_CODE"):
+        raise RuntimeError(
+            f"마이홈 API 오류 {code}: {header.get('resultMsg', '')}"[:160])
+    body = (payload.get("response") or {}).get("body") or payload.get("body") \
+        or payload
+    items = body.get("items") if isinstance(body, dict) else None
+    if isinstance(items, dict):
+        items = items.get("item")
+    if isinstance(items, dict):
+        return [items]
+    if isinstance(items, list):
+        return [x for x in items if isinstance(x, dict)]
+    return []
+
+
+def parse_myhome(payload, region: str) -> list[dict]:
+    """API 응답 JSON을 공고 형식으로 바꾼다. 마감 지난 공고는 제외."""
     out = []
-    for row_html, cells in table_rows(page):
-        joined = " ".join(cells)
-        if ("서울" in joined or "경기" in joined) and "공고" in joined:
-            region = "서울" if "서울" in joined else "경기"
-            out.append(notice("마이홈", "공공임대·분양", cells[0][:120],
-                              region, "", "", "공고중", url))
-    if not out:
-        raise RuntimeError("마이홈 접속은 됐으나 공고 목록을 찾지 못함")
+    for item in _myhome_items(payload):
+        title = _first(item, ("pblancNm", "rcritPblancNm", "noticeNm",
+                              "hsmpNm", "title"))
+        if not title:
+            continue
+        kind = _first(item, ("suplyTyNm", "houseTyNm", "suplyTy")) \
+            or "공공임대"
+        posted = _first(item, ("rcritPblancDe", "pblancDe", "beginDe",
+                               "registDe", "frstRegistDe"))
+        deadline = _first(item, ("endDe", "rcritEndDe", "prsntmEndDe",
+                                 "applyEndDe", "closDe"))
+        if not still_relevant(posted, deadline, keep_days=60):
+            continue
+        link = _first(item, ("url", "detailUrl", "pblancUrl", "linkUrl"))
+        if not link.startswith("http"):
+            link = MYHOME_LIST_URL
+        status = _first(item, ("pblancSttusNm", "sttusNm", "status")) \
+            or "공고중"
+        out.append(notice("마이홈", kind, title, region,
+                          posted, deadline, status, link))
+    return out
+
+
+def crawl_myhome() -> list[dict]:
+    key = os.environ.get("MYHOME_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("MYHOME_API_KEY 미설정 — GitHub Secret 등록 필요")
+    # 공공데이터포털 키는 인코딩/디코딩 두 형태가 발급된다. 이미
+    # 퍼센트 인코딩된 키는 그대로, 아니면 인코딩해서 넣는다.
+    key_q = key if "%" in key else urllib.parse.quote(key, safe="")
+    out = []
+    for brtc, region in MYHOME_REGIONS.items():
+        for page_no in range(1, 11):
+            q = urllib.parse.urlencode({
+                "brtcCode": brtc, "numOfRows": 100, "pageNo": page_no,
+                "_type": "json",
+            })
+            url = f"{MYHOME_API}?serviceKey={key_q}&{q}"
+            try:
+                text = fetch(url, timeout=20)
+            except Exception as e:
+                # URL(인증키 포함)이 오류 메시지에 새지 않게 한다.
+                raise RuntimeError(
+                    f"마이홈 API 호출 실패({region}): {type(e).__name__}"
+                ) from None
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                raise RuntimeError(
+                    f"마이홈 API 응답이 JSON이 아님({region})") from None
+            items = parse_myhome(payload, region)
+            out.extend(items)
+            if len(_myhome_items(payload)) < 100:
+                break
     return out
 
 
