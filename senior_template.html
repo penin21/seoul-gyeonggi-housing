@@ -106,7 +106,12 @@ if(!list.length){
     return '<div class="notice"><a href="' + n["링크"] + '" target="_blank" rel="noopener">' + n["공고명"] + '</a>'
       + '<div class="meta">' + regionOf(n) + ' · ' + n["기관"] + ' ' + (n["유형"]||"") + ' · 게시 ' + (n["게시일"]||"-")
       + ' · 마감 ' + (n["마감일"]||"공고문 확인") + ' ' + badge
-      + '<br><span class="badge check">전용면적 공고문 확인 필요</span></div></div>';
+      + '<br>' + (n["평형"] || n["가격"]
+          ? '<span class="badge ok">평형 ' + (n["평형"]||"공고문 확인 필요")
+            + '</span> <span class="badge ok">가격 '
+            + (n["가격"]||"공고문 확인 필요") + '</span>'
+          : '<span class="badge check">전용면적·가격 공고문 확인 필요</span>')
+      + '</div></div>';
   }).join("");
 }
 </script>
