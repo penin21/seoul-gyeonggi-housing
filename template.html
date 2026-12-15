@@ -22,6 +22,7 @@
   .badge { display: inline-block; padding: 1px 7px; border-radius: 999px;
            border: 1px solid #8888; font-size: .8rem; white-space: nowrap; }
   .soon { color: #c0392b; font-weight: 700; white-space: nowrap; }
+  .src-fail { color: #c0392b; font-weight: 700; }
   a { color: inherit; }
   .empty { padding: 24px; text-align: center; opacity: .7; }
   @media (max-width: 640px) { .hide-m { display: none; } }
@@ -48,10 +49,16 @@
 <script>
 const DATA = __DATA_JSON__;
 const notices = DATA["공고"] || [];
-document.getElementById("meta").textContent =
-  "마지막 수집: " + DATA["수집시각"] + " · 총 " + notices.length + "건 · " +
-  (DATA["소스상태"] || []).map(s => s["소스"] + " " + s["상태"] +
-    (s["수집"] != null ? " " + s["수집"] + "건" : "")).join(" / ");
+document.getElementById("meta").innerHTML =
+  "마지막 수집: " + esc(DATA["수집시각"]) + " · 총 " + notices.length + "건 · " +
+  (DATA["소스상태"] || []).map(s => {
+    const label = s["소스"] + " " + s["상태"] +
+      (s["수집"] != null ? " " + s["수집"] + "건" : "");
+    return s["상태"] === "실패"
+      ? '<span class="src-fail" title="' + esc(s["이유"] || "") + '">' +
+        esc(label) + "</span>"
+      : esc(label);
+  }).join(" / ");
 
 function fill(id, values) {
   const sel = document.getElementById(id);
