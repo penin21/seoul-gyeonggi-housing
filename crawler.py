@@ -89,7 +89,8 @@ def page_text(page: str) -> str:
 def table_rows(page: str) -> list[tuple[str, list[str]]]:
     """(행 HTML, 셀 텍스트 목록) 목록을 돌려준다."""
     rows = []
-    for row_html in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.S | re.I):
+    # 행 태그 속성(data-hmno 등)도 쓸 수 있게 여는 태그까지 포함한다.
+    for row_html in re.findall(r"(<tr[^>]*>.*?</tr>)", page, re.S | re.I):
         cells = [clean(c) for c in
                  re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row_html, re.S | re.I)]
         if cells:
@@ -174,23 +175,243 @@ def notice(org, kind, title, region, posted, deadline, status, link):
         "기관": org, "유형": kind, "공고명": title, "지역": region,
         "게시일": norm_date(posted), "마감일": norm_date(deadline),
         "상태": status, "링크": link,
+        # 평형: 주택형 이름과 전용면적을 구분한 요약 (예: "51형(전용 51.37㎡)")
+        # 가격: 분양가 또는 임대보증금·월임대료 요약 (범위면 범위)
+        # 상세: 주택형별 [{주택형, 전용면적, 가격}] — 아코디언 표시용
+        "평형": "", "가격": "", "상세": [],
     }
 
 
-def fetch_deadlines(jobs: list[tuple[str, str, str]]) -> list[str]:
-    """(링크, referer, 게시일) 목록의 마감일을 병렬로 뽑는다."""
+# ------------------------------------------------------- 평형·가격 추출
+def _won(v) -> int | None:
+    """'386,720,000' / '3억 8,672만원' / 40534(만원 단위 아님) -> 원 단위 int."""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v) if v > 0 else None
+    s = str(v).replace(",", "").strip()
+    if re.fullmatch(r"\d+원", s):
+        s = s[:-1]
+    if not s or "확인" in s or s in ("-", "0"):
+        return None
+    m = re.match(r"(?:(\d+(?:\.\d+)?)억)?\s*(?:(\d+(?:\.\d+)?)만)?원?$", s)
+    if m and (m.group(1) or m.group(2)):
+        total = float(m.group(1) or 0) * 100_000_000 \
+            + float(m.group(2) or 0) * 10_000
+        return int(total) or None
+    if re.fullmatch(r"\d+", s):
+        return int(s) or None
+    return None
+
+
+def fmt_won(w: int | None) -> str:
+    if not w:
+        return ""
+    if w >= 100_000_000:
+        eok, rest = divmod(w, 100_000_000)
+        man = rest // 10_000
+        return f"{eok}억 {man:,}만원" if man else f"{eok}억원"
+    if w >= 10_000:
+        return f"{w // 10_000:,}만원"
+    return f"{w:,}원"
+
+
+def _range_won(values: list[int]) -> str:
+    vals = sorted({v for v in values if v})
+    if not vals:
+        return ""
+    if len(vals) == 1:
+        return fmt_won(vals[0])
+    return f"{fmt_won(vals[0])}~{fmt_won(vals[-1])}"
+
+
+def summarize_units(n: dict, units: list[dict]) -> None:
+    """주택형별 상세 목록으로 평형·가격 요약을 채운다."""
+    seen, uniq = set(), []
+    for u in units:
+        key = (u.get("주택형", ""), u.get("전용면적", ""), u.get("가격", ""))
+        if key in seen or not any(key):
+            continue
+        seen.add(key)
+        uniq.append(u)
+    if not uniq:
+        return
+    n["상세"] = uniq[:20]
+    parts = []
+    for u in uniq:
+        label = u.get("주택형", "")
+        area = u.get("전용면적", "")
+        if label and area and area not in label:
+            parts.append(f"{label}(전용 {area}㎡)")
+        elif label:
+            parts.append(label)
+        elif area:
+            parts.append(f"전용 {area}㎡")
+    n["평형"] = ", ".join(dict.fromkeys(parts))
+    prices = [u["가격"] for u in uniq if u.get("가격")]
+    n["가격"] = " / ".join(dict.fromkeys(prices))
+
+
+def _tables(page: str) -> list[list[list[str]]]:
+    out = []
+    for t in re.findall(r"<table[^>]*>(.*?)</table>", page, re.S | re.I):
+        rows = []
+        for r in re.findall(r"<tr[^>]*>(.*?)</tr>", t, re.S | re.I):
+            cells = [clean(c) for c in
+                     re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", r, re.S | re.I)]
+            if cells:
+                rows.append(cells)
+        if rows:
+            out.append(rows)
+    return out
+
+
+_PRICE_COLS = ("평균분양가격", "분양가격", "공급금액", "분양가")
+_DEPOSIT_COLS = ("임대보증금", "전세보증금", "보증금")
+_RENT_COLS = ("월임대료", "월세")
+
+
+def units_from_tables(page: str) -> list[dict]:
+    """주택형/전용면적/가격 열이 있는 표에서 주택형별 상세를 뽑는다."""
+    units = []
+    for rows in _tables(page):
+        header = None
+        for i, cells in enumerate(rows):
+            joined = " ".join(cells)
+            if "주택형" in joined and ("전용면적" in joined
+                                       or any(k in joined for k in _PRICE_COLS)):
+                header = (i, cells)
+                break
+        if not header:
+            continue
+        hi, cols = header
+
+        def col(*names):
+            for j, c in enumerate(cols):
+                if any(name in c for name in names):
+                    return j
+            return None
+
+        c_ty = col("주택형")
+        c_area = col("전용면적")
+        c_price = col(*_PRICE_COLS)
+        c_dep = col(*_DEPOSIT_COLS)
+        c_rent = col(*_RENT_COLS)
+        for cells in rows[hi + 1:]:
+            if len(cells) <= max(x for x in (c_ty, c_area, c_price, c_dep,
+                                             c_rent) if x is not None):
+                continue
+            ty = cells[c_ty].strip() if c_ty is not None else ""
+            if not ty or ty in ("주택형", "계", "합계") or "조회된" in ty:
+                continue
+            # 59.6300A -> 59형, 74형 -> 74형
+            m = re.match(r"(\d{2,3})(?:\.\d+)?([A-Za-z]*)형?$", ty)
+            label = f"{int(m.group(1))}{m.group(2)}형" if m else ty
+            area = ""
+            if c_area is not None:
+                am = re.search(r"\d+(?:\.\d+)?", cells[c_area])
+                if am:
+                    area = am.group(0)
+            if not area and m:
+                area = str(int(m.group(1)))
+            price = ""
+            if c_price is not None:
+                w = _won(cells[c_price])
+                # 청약홈 공급금액은 만원 단위 표기
+                if w and w < 1_000_000:
+                    w *= 10_000
+                price = f"분양가 {fmt_won(w)}" if w else ""
+            else:
+                dep = _won(cells[c_dep]) if c_dep is not None else None
+                rent = _won(cells[c_rent]) if c_rent is not None else None
+                bits = []
+                if dep:
+                    bits.append(f"보증금 {fmt_won(dep)}")
+                if rent:
+                    bits.append(f"월 {fmt_won(rent)}")
+                price = " · ".join(bits)
+            units.append({"주택형": label, "전용면적": area, "가격": price})
+    return units
+
+
+def detail_from_text(n: dict, text: str, extra: str = "") -> None:
+    """상세 본문·제목·첨부파일명에서 평형·가격을 최대한 뽑는다."""
+    if n.get("상세"):
+        return
+    units = []
+    # 주택형 이름 (34형, 59A형 등) — 제목/첨부파일명/본문 앞부분
+    tys = []
+    for src in (n["공고명"], extra, text):
+        for m in re.finditer(r"(\d{2,3})([A-Za-z]?)형(?![가-힣])", src):
+            label = f"{int(m.group(1))}{m.group(2)}형"
+            if label not in tys:
+                tys.append(label)
+    # 전용면적 수치/범위
+    areas = []
+    for m in re.finditer(r"전용\s*면적[^0-9]{0,12}(\d+(?:\.\d+)?)"
+                         r"(?:\s*[~∼-]\s*(\d+(?:\.\d+)?))?\s*㎡", text):
+        areas.append(m.group(1))
+        if m.group(2):
+            areas.append(m.group(2))
+    # 가격: 보증금/월임대료/분양가 뒤 금액
+    def amount_after(*keywords):
+        for kw in keywords:
+            for m in re.finditer(re.escape(kw), text):
+                seg = text[m.end():m.end() + 60]
+                am = re.search(r"([\d,]+(?:\.\d+)?\s*억\s*[\d,]*\s*만?원?"
+                               r"|[\d,]+\s*만원|[\d,]{6,}\s*원)", seg)
+                if am:
+                    w = _won(am.group(1).replace(" ", ""))
+                    if w:
+                        return w
+        return None
+
+    dep = amount_after("임대보증금", "전세보증금", "보증금")
+    rent = amount_after("월임대료", "월 임대료", "월세")
+    sale = amount_after("분양가격", "분양가", "공급금액")
+    price = ""
+    if sale:
+        price = f"분양가 {fmt_won(sale)}"
+    else:
+        bits = []
+        if dep:
+            bits.append(f"보증금 {fmt_won(dep)}")
+        if rent:
+            bits.append(f"월 {fmt_won(rent)}")
+        price = " · ".join(bits)
+    if tys:
+        for label in tys[:10]:
+            units.append({"주택형": label, "전용면적": "", "가격": price})
+    elif areas:
+        lo, hi = min(map(float, areas)), max(map(float, areas))
+        area = f"{lo:g}" if lo == hi else f"{lo:g}~{hi:g}"
+        units.append({"주택형": "", "전용면적": area, "가격": price})
+    elif price:
+        units.append({"주택형": "", "전용면적": "", "가격": price})
+    summarize_units(n, units)
+
+
+
+def fetch_details(jobs: list[tuple[str, str, str]]) -> list[tuple[str, str, list]]:
+    """(링크, referer, 게시일) -> (마감일, 본문텍스트, 주택형별상세) 병렬 조회."""
     def one(job):
         link, referer, posted = job
         try:
             detail = fetch(link, referer=referer)
-            return extract_deadline(page_text(detail), parse_date(posted))
+            text = page_text(detail)
+            return (extract_deadline(text, parse_date(posted)), text,
+                    units_from_tables(detail))
         except Exception as e:
             print(f"[경고] 상세 실패 {link[:60]}: {e}", file=sys.stderr)
-            return ""
+            return "", "", []
     if not jobs:
         return []
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         return list(ex.map(one, jobs))
+
+
+def fetch_deadlines(jobs: list[tuple[str, str, str]]) -> list[str]:
+    return [d for d, _, _ in fetch_details(jobs)]
 
 
 # 빌라(연립·다세대)만 나온 공고 제외. 아파트와 섞인 공고는 남긴다.
@@ -257,6 +478,12 @@ def crawl_lh(mi: int, label: str) -> list[dict]:
                     f"&uppAisTpCd={upp}&aisTpCd={ais}&mi={mi}")
         out.append(notice("LH", cells[1] or label, title, region,
                           cells[5], cells[6], cells[7], link))
+    # 상세 페이지 주택형 안내표에서 평형·가격을 채운다.
+    details = fetch_details([(n["링크"], url, n["게시일"]) for n in out])
+    for n, (_, text, units) in zip(out, details):
+        summarize_units(n, units)
+        if not n["상세"] and text:
+            detail_from_text(n, text)
     return out
 
 
@@ -291,14 +518,20 @@ def crawl_gh() -> list[dict]:
             elif href.startswith("/"):
                 link = "https://www.gh.or.kr" + href
         candidates.append((title, posted, link))
-    deadlines = fetch_deadlines([(link, base, posted)
-                                 for _, posted, link in candidates])
+    details = fetch_details([(link, base, posted)
+                             for _, posted, link in candidates])
     out = []
-    for (title, posted, link), deadline in zip(candidates, deadlines):
+    for (title, posted, link), (deadline, text, units) in zip(candidates,
+                                                              details):
         if not still_relevant(posted, deadline, keep_days=14):
             continue  # 마감 지난 공고 제외 (마감일 미확인분은 2주만 유지)
-        out.append(notice("GH", "임대·분양", title, "경기",
-                          posted, deadline, "공고중", link))
+        n = notice("GH", "임대·분양", title, "경기",
+                   posted, deadline, "공고중", link)
+        summarize_units(n, units)
+        if not n["상세"]:
+            # 본문에 수치가 없으면 첨부 공고문 파일명(예: 대곡역두산위브(34형))까지 본다
+            detail_from_text(n, text, extra=text)
+        out.append(n)
     return out
 
 
@@ -407,10 +640,11 @@ def crawl_sh() -> list[dict]:
                 board_items.append((title, posted, link))
             if not still_relevant(oldest, "", keep_days=45):
                 break
-        deadlines = fetch_deadlines(
+        details = fetch_details(
             [(link, SH_BOARD + "/list.do", posted)
              for _, posted, link in board_items])
-        for (title, posted, link), deadline in zip(board_items, deadlines):
+        for (title, posted, link), (deadline, text, units) in zip(
+                board_items, details):
             if not still_relevant(posted, deadline, keep_days=30):
                 continue
             matched = None
@@ -422,9 +656,14 @@ def crawl_sh() -> list[dict]:
                 if deadline and not matched["마감일"]:
                     matched["마감일"] = deadline
                 matched["링크"] = link  # 공고문 상세로 연결
+                target = matched
             else:
-                out.append(notice("SH", _sh_kind(title), title, "서울",
-                                  posted, deadline, "공고중", link))
+                target = notice("SH", _sh_kind(title), title, "서울",
+                                posted, deadline, "공고중", link)
+                out.append(target)
+            summarize_units(target, units)
+            if not target["상세"]:
+                detail_from_text(target, text, extra=text)
     except Exception as e:
         errors.append(f"게시판:{type(e).__name__}")
         print(f"[경고] SH 게시판 실패: {e}", file=sys.stderr)
@@ -452,6 +691,8 @@ def crawl_applyhome() -> list[dict]:
                 break
             page_has_open = False
             for row_html, cells in rows:
+                hm = re.search(r'data-hmno="(\d+)"', row_html)
+                pb = re.search(r'data-pbno="(\d+)"', row_html)
                 # 지역, 주택구분, 분양/임대, 주택명, 시공사, 문의처,
                 # 모집공고일, 청약기간, 당첨자발표, ...
                 period = cells[7]
@@ -460,11 +701,24 @@ def crawl_applyhome() -> list[dict]:
                 if dl and dl < TODAY:
                     continue  # 청약 마감 지난 공고 제외
                 page_has_open = True
+                detail_url = url
+                if hm and pb:
+                    detail_url = ("https://www.applyhome.co.kr/ai/aia/"
+                                  "selectAPTLttotPblancDetail.do"
+                                  f"?houseManageNo={hm.group(1)}"
+                                  f"&pblancNo={pb.group(1)}")
                 out.append(notice("청약홈", f"{cells[1]} {cells[2]}", cells[3],
-                                  area, cells[6], deadline, "공고중", url))
+                                  area, cells[6], deadline, "공고중",
+                                  detail_url))
             if not page_has_open:
                 break  # 이 페이지가 전부 마감이면 다음 페이지도 마감
             time.sleep(0.3)
+    # 상세의 공급금액표(주택형=전용면적, 공급금액 만원 단위)에서 채운다.
+    details = fetch_details([(n["링크"], base, n["게시일"]) for n in out])
+    for n, (_, text, units) in zip(out, details):
+        summarize_units(n, units)
+        if not n["상세"] and text:
+            detail_from_text(n, text)
     return out
 
 
@@ -546,8 +800,28 @@ def parse_myhome(payload, region: str) -> list[dict]:
             link = MYHOME_LIST_URL
         status = _first(item, ("pblancSttusNm", "sttusNm", "status")) \
             or "공고중"
-        out.append(notice("마이홈", kind, title, region,
-                          posted, deadline, status, link))
+        n = notice("마이홈", kind, title, region,
+                   posted, deadline, status, link)
+        # 기본임대보증금/기본월임대료와 전용면적 필드(문서 표가 비어
+        # 후보명을 폭넓게 받는다). 값 단위는 원으로 본다.
+        dep = _won(_first(item, ("bassRentGtn", "rentGtn", "bassGtn",
+                                 "imprty", "deposit")))
+        rent = _won(_first(item, ("bassMtRntchrg", "mtRntchrg",
+                                  "bassMtRent", "monthlyRent")))
+        area_v = _first(item, ("prvuseAr", "suplyPrvuseAr", "exclusiveAr",
+                               "dedicatedAr", "ar", "suplyAr"))
+        area_m = re.search(r"\d+(?:\.\d+)?", area_v or "")
+        ty = _first(item, ("stleNm", "houseStleNm", "tyNm"))
+        bits = []
+        if dep:
+            bits.append(f"보증금 {fmt_won(dep)}")
+        if rent:
+            bits.append(f"월 {fmt_won(rent)}")
+        if bits or area_m or ty:
+            summarize_units(n, [{"주택형": ty,
+                                 "전용면적": area_m.group(0) if area_m else "",
+                                 "가격": " · ".join(bits)}])
+        out.append(n)
     return out
 
 
