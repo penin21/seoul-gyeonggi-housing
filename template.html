@@ -25,6 +25,13 @@
   .src-fail { color: #c0392b; font-weight: 700; }
   a { color: inherit; }
   .empty { padding: 24px; text-align: center; opacity: .7; }
+  .toggle { margin-top: 4px; padding: 3px 10px; font-size: .82rem;
+            border-radius: 999px; border: 1px solid #8888;
+            background: transparent; color: inherit; cursor: pointer; }
+  .detail td { background: #8881; font-size: .9rem; }
+  .detail table { width: auto; min-width: min(520px, 100%); }
+  .detail th, .detail td { border-bottom: 1px solid #8883; padding: 5px 10px 5px 0; }
+  .detail .lbl { opacity: .7; white-space: nowrap; padding-right: 12px; }
   @media (max-width: 640px) { .hide-m { display: none; } }
 </style>
 </head>
@@ -97,19 +104,44 @@ function render() {
           ? ' <span class="soon">마감 임박 D-' + left + "</span>"
           : left !== null && left >= 0 ? " (D-" + left + ")" : "")
       : "-";
+    const units = n["상세"] || [];
+    const detailBody = units.length
+      ? "<table><tr><th>주택형</th><th>전용면적</th><th>가격</th></tr>" +
+        units.map(u => "<tr><td>" + esc(u["주택형"] || "-") + "</td><td>" +
+          (u["전용면적"] ? esc(u["전용면적"]) + "㎡" : "공고문 확인 필요") +
+          "</td><td>" + esc(u["가격"] || "공고문 확인 필요") +
+          "</td></tr>").join("") + "</table>"
+      : "<table>" +
+        "<tr><td class='lbl'>평형</td><td>" +
+          esc(n["평형"] || "공고문 확인 필요") + "</td></tr>" +
+        "<tr><td class='lbl'>가격</td><td>" +
+          esc(n["가격"] || "공고문 확인 필요") + "</td></tr></table>";
     return "<tr><td><span class='badge'>" + esc(n["기관"]) + "</span></td>" +
       "<td>" + esc(n["지역"]) + "</td>" +
       "<td class='hide-m'>" + esc(n["유형"]) + "</td>" +
       "<td><a href='" + esc(n["링크"]) + "' target='_blank' rel='noopener'>" +
-        esc(n["공고명"]) + "</a></td>" +
+        esc(n["공고명"]) + "</a><br>" +
+        "<button type='button' class='toggle' aria-expanded='false'>" +
+        "평형·가격 ▾</button></td>" +
       "<td class='hide-m'>" + esc(n["게시일"] || "-") + "</td>" +
       "<td>" + dl + "</td>" +
-      "<td class='hide-m'>" + esc(n["상태"]) + "</td></tr>";
+      "<td class='hide-m'>" + esc(n["상태"]) + "</td></tr>" +
+      "<tr class='detail' hidden><td colspan='7'>" + detailBody +
+      "</td></tr>";
   }).join("");
   document.getElementById("empty").hidden = list.length > 0;
 }
 ["f-org","f-region","f-kind","f-q"].forEach(id =>
   document.getElementById(id).addEventListener("input", render));
+document.getElementById("rows").addEventListener("click", e => {
+  const btn = e.target.closest(".toggle");
+  if (!btn) return;
+  const row = btn.closest("tr").nextElementSibling;
+  const open = row.hidden;
+  row.hidden = !open;
+  btn.setAttribute("aria-expanded", open);
+  btn.textContent = open ? "평형·가격 ▴" : "평형·가격 ▾";
+});
 render();
 </script>
 </body>
