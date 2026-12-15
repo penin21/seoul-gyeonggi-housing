@@ -193,6 +193,23 @@ def fetch_deadlines(jobs: list[tuple[str, str, str]]) -> list[str]:
         return list(ex.map(one, jobs))
 
 
+# 빌라(연립·다세대)만 나온 공고 제외. 아파트와 섞인 공고는 남긴다.
+# 유형은 분류값이라 그대로 보고, 공고명은 "빌리지/빌라트" 같은
+# 아파트 단지명 오탐을 피한다.
+_VILLA_KIND = ("빌라", "연립", "다세대")
+_VILLA_TITLE = re.compile(
+    r"빌라(?!지|트)|연립주택|다세대주택|연립(?=[\s\(\)\[\]·,]|$)|다세대(?=[\s\(\)\[\]·,]|$)")
+
+
+def is_villa(n: dict) -> bool:
+    kind, title = n.get("유형", ""), n.get("공고명", "")
+    if "아파트" in kind or "아파트" in title:
+        return False  # 아파트가 섞인 공고는 유지
+    if any(k in kind for k in _VILLA_KIND):
+        return True
+    return bool(_VILLA_TITLE.search(title))
+
+
 def still_relevant(posted_s: str, deadline_s: str, keep_days: int = 30) -> bool:
     """마감이 지났으면 제외. 마감일을 모르면 최근 게시분만 유지."""
     dl = parse_date(deadline_s)
@@ -508,8 +525,11 @@ def parse_myhome(payload, region: str) -> list[dict]:
                               "hsmpNm", "title"))
         if not title:
             continue
-        kind = _first(item, ("suplyTyNm", "houseTyNm", "suplyTy")) \
-            or "공공임대"
+        kind = _first(item, ("suplyTyNm", "suplyTy")) or "공공임대"
+        house_ty = _first(item, ("houseTyNm", "houseTy"))
+        if house_ty and house_ty not in kind:
+            # 주택유형(아파트/연립/다세대 등)을 유형에 붙여 빌라 제외에 쓴다.
+            kind = f"{kind}·{house_ty}"
         posted = _first(item, ("rcritPblancDe", "pblancDe", "beginDe",
                                "registDe", "frstRegistDe", "pblancBeginDe",
                                "rcritBeginDe", "beginDt", "pblancDt"))
@@ -610,8 +630,11 @@ def collect() -> tuple[list[dict], list[dict]]:
         started = time.time()
         try:
             items = fn()
-            kept = 0
+            kept = excluded = 0
             for it in items:
+                if is_villa(it):
+                    excluded += 1
+                    continue
                 key = (it["기관"], it["공고명"], it["게시일"])
                 if key in seen:
                     continue
@@ -620,6 +643,9 @@ def collect() -> tuple[list[dict], list[dict]]:
                 kept += 1
             entry = {"소스": name, "상태": "성공", "수집": kept,
                      "초": round(time.time() - started, 1)}
+            if excluded:
+                entry["빌라제외"] = excluded
+                print(f"[제외] {name}: 빌라·연립·다세대 {excluded}건")
             if kept == 0 and SOURCE_DIAG.get(name):
                 entry["진단"] = SOURCE_DIAG[name][:500]
             report.append(entry)
