@@ -70,7 +70,7 @@ def fetch(url: str, referer: str | None = None, timeout: int = TIMEOUT,
                 urllib.error.URLError) as e:
             last_exc = e
             if attempt < retries:
-                time.sleep(2)
+                time.sleep(2 * (attempt + 1))
     raise last_exc  # type: ignore[misc]
 
 
@@ -205,7 +205,8 @@ def still_relevant(posted_s: str, deadline_s: str, keep_days: int = 30) -> bool:
 # ---------------------------------------------------------------- LH
 def crawl_lh(mi: int, label: str) -> list[dict]:
     url = f"https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancList.do?mi={mi}"
-    page = fetch(url)
+    # LH는 간헐적으로 느려서 타임아웃을 넉넉히, 재시도는 2회까지.
+    page = fetch(url, timeout=40, retries=2)
     out = []
     for row_html, cells in table_rows(page):
         # 번호, 유형, 공고명, 지역, 첨부, 게시일, 마감일, 상태, 조회수
@@ -486,8 +487,11 @@ def _myhome_items(payload) -> list[dict]:
             f"마이홈 API 오류 {code}: {header.get('resultMsg', '')}"[:160])
     body = (payload.get("response") or {}).get("body") or payload.get("body") \
         or payload
-    items = body.get("items") if isinstance(body, dict) else None
-    if isinstance(items, dict):
+    if not isinstance(body, dict):
+        return []
+    # 실제 응답은 response→body→item 이다(표준 items 래퍼가 없음).
+    items = body.get("item", body.get("items"))
+    if isinstance(items, dict) and "item" in items:
         items = items.get("item")
     if isinstance(items, dict):
         return [items]
@@ -507,12 +511,17 @@ def parse_myhome(payload, region: str) -> list[dict]:
         kind = _first(item, ("suplyTyNm", "houseTyNm", "suplyTy")) \
             or "공공임대"
         posted = _first(item, ("rcritPblancDe", "pblancDe", "beginDe",
-                               "registDe", "frstRegistDe"))
+                               "registDe", "frstRegistDe", "pblancBeginDe",
+                               "rcritBeginDe", "beginDt", "pblancDt"))
         deadline = _first(item, ("endDe", "rcritEndDe", "prsntmEndDe",
-                                 "applyEndDe", "closDe"))
-        if not still_relevant(posted, deadline, keep_days=60):
+                                 "applyEndDe", "closDe", "pblancEndDe",
+                                 "rcritClosDe", "endDt", "closDt"))
+        # 날짜 필드를 못 찾으면 버리지 않는다(API는 진행 중 공고 위주).
+        if (posted or deadline) and not still_relevant(
+                posted, deadline, keep_days=60):
             continue
-        link = _first(item, ("url", "detailUrl", "pblancUrl", "linkUrl"))
+        link = _first(item, ("pcUrl", "url", "detailUrl", "pblancUrl",
+                             "linkUrl", "mobileUrl"))
         if not link.startswith("http"):
             link = MYHOME_LIST_URL
         status = _first(item, ("pblancSttusNm", "sttusNm", "status")) \
@@ -549,12 +558,27 @@ def crawl_myhome() -> list[dict]:
             except ValueError:
                 raise RuntimeError(
                     f"마이홈 API 응답이 JSON이 아님({region})") from None
+            raw = _myhome_items(payload)
             items = parse_myhome(payload, region)
             out.extend(items)
+            body = ((payload.get("response") or {}).get("body")
+                    if isinstance(payload, dict) else None) or {}
+            header = ((payload.get("response") or {}).get("header")
+                      if isinstance(payload, dict) else None) or {}
+            diag = (f"{region} totalCount={body.get('totalCount')} "
+                    f"원본={len(raw)}건 유지={len(items)}건 "
+                    f"resultCode={header.get('resultCode')} "
+                    f"resultMsg={header.get('resultMsg')}")
+            if raw:
+                diag += f" 필드={','.join(sorted(raw[0]))[:300]}"
+            SOURCE_DIAG["마이홈"] = (SOURCE_DIAG.get("마이홈", "")
+                                    + " | " + diag).strip(" |")
             if len(_myhome_items(payload)) < 100:
                 break
     return out
 
+
+SOURCE_DIAG: dict[str, str] = {}
 
 SOURCES = [
     ("LH 임대", lambda: crawl_lh(1026, "임대")),
@@ -594,8 +618,11 @@ def collect() -> tuple[list[dict], list[dict]]:
                 seen.add(key)
                 notices.append(it)
                 kept += 1
-            report.append({"소스": name, "상태": "성공", "수집": kept,
-                           "초": round(time.time() - started, 1)})
+            entry = {"소스": name, "상태": "성공", "수집": kept,
+                     "초": round(time.time() - started, 1)}
+            if kept == 0 and SOURCE_DIAG.get(name):
+                entry["진단"] = SOURCE_DIAG[name][:500]
+            report.append(entry)
             print(f"[성공] {name}: {kept}건")
         except Exception as e:  # 한 소스 실패가 전체를 죽이면 안 된다
             report.append({"소스": name, "상태": "실패",
