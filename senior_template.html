@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>수원·남양주 노인 임대주택 공고</title>
+<style>
+body{font-family:-apple-system,"Malgun Gothic",sans-serif;margin:0;background:#f6f7f9;color:#222}
+main{max-width:860px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:24px;margin:8px 0 4px}
+.sub{color:#666;font-size:14px;margin-bottom:16px}
+.card{background:#fff;border:1px solid #e3e6ea;border-radius:12px;padding:16px;margin-bottom:14px}
+.card h2{font-size:17px;margin:0 0 10px}
+.chip{display:inline-block;background:#eef3ff;color:#2456c8;border-radius:999px;padding:3px 10px;font-size:13px;margin:2px 4px 2px 0}
+.warn{background:#fff7e6;border-color:#f0d9a8}
+.notice{border-top:1px solid #eee;padding:12px 0}
+.notice:first-of-type{border-top:none}
+.notice a{color:#1450c8;text-decoration:none;font-weight:600;font-size:16px}
+.meta{color:#555;font-size:14px;margin-top:4px;line-height:1.6}
+.badge{display:inline-block;border-radius:6px;padding:1px 7px;font-size:12px;font-weight:700}
+.soon{background:#ffe3e3;color:#b00020}
+.ok{background:#e4f5e9;color:#137333}
+.check{background:#fff3cd;color:#7a5b00}
+.empty{color:#666;padding:12px 0}
+ul{margin:6px 0;padding-left:20px;line-height:1.7;font-size:14px}
+.small{font-size:13px;color:#666;line-height:1.6}
+</style>
+</head>
+<body>
+<main>
+<h1>수원·남양주 노인 임대주택 공고</h1>
+<div class="sub" id="updated"></div>
+
+<section class="card">
+<h2>찾는 조건</h2>
+<span class="chip">수원 · 남양주</span>
+<span class="chip">고령자 부부 2인 가구</span>
+<span class="chip">생계급여 수급</span>
+<span class="chip">청약통장 없음</span>
+<span class="chip">전용면적 40㎡ 이상 희망</span>
+<ul>
+<li><b>국민임대</b>: 전용 50㎡ 미만(41·46형)이 표적입니다. 해당 시로 이사해 거주지를 맞추면 거주지 1순위가 되고, 51형 이상은 청약통장 납입 횟수로 순위를 정해 통장이 없으면 불리합니다.</li>
+<li><b>통합공공임대</b>: 생계급여 수급자는 우선공급 대상이 될 수 있습니다.</li>
+<li><b>GH 매입임대</b>: 생계급여 1순위, 2형(전용 50㎡ 초과~85㎡ 이하)이 면적 조건에 맞습니다. 공고일 현재 해당 시·군 주민등록이 필요합니다.</li>
+<li><b>전세임대</b>: 생계급여 1순위. 수도권 지원한도 안에서 전용 40㎡ 이상 집을 구할 수 있는지가 관건입니다.</li>
+<li><b>영구임대</b>: 생계급여 1순위지만 전용 40㎡ 이하로 나오는 경우가 많아 면적 조건과 충돌할 수 있습니다.</li>
+</ul>
+</section>
+
+<section class="card warn">
+<h2>읽을 때 주의</h2>
+<div class="small">전용면적은 공고 목록만으로 확정할 수 없습니다. 46형 같은 주택형 이름과 실제 전용면적이 다를 수 있으니, 신청 전 공식 공고문의 공급표에서 전용면적을 꼭 확인하세요. 예비입주자 모집호수는 지금 비어 있는 세대수가 아니라 대기 순번 규모입니다.</div>
+</section>
+
+<section class="card">
+<h2>조건에 맞는 공고 <span id="count"></span></h2>
+<div id="list"></div>
+</section>
+
+<section class="card">
+<h2>앞으로 나올 계획 물량</h2>
+<ul>
+<li><b>수원 당수2 통합공공임대 664가구</b> — 2027년 모집 계획</li>
+<li><b>남양주 왕숙 통합공공임대 2,061가구</b> — 2027년 3~4분기 모집 계획</li>
+</ul>
+<div class="small">평형 구성이 아직 발표되지 않아 이 중 전용 40㎡ 이상이 몇 세대인지는 공고가 나와야 확정됩니다. 국민임대 예비 모집은 연 5회(3·5·7·9·11월) 정례로, GH 매입임대는 연 2회 수준으로 반복됩니다.</div>
+</section>
+
+<div class="small">전체 공고는 <a href="../">서울·경기 청약 공고 모음</a>에서 볼 수 있습니다. 이 페이지는 1시간마다 자동 수집해 갱신됩니다.</div>
+</main>
+<script>
+const DATA = __DATA_JSON__;
+const TARGET_TYPES = ["국민임대","통합공공임대","매입임대","전세임대","영구임대"];
+const EXCLUDE = ["청년","신혼","신생아","기숙사","분양","장기전세","행복주택","무순위","잔여세대"];
+function regionOf(n){
+  const text = (n["지역"]||"") + " " + (n["공고명"]||"");
+  if(text.includes("수원")) return "수원";
+  if(text.includes("남양주")) return "남양주";
+  return null;
+}
+function matches(n){
+  if(!regionOf(n)) return false;
+  const type = n["유형"]||"", name = n["공고명"]||"";
+  if(EXCLUDE.some(k => name.includes(k) || type.includes(k))) return false;
+  return TARGET_TYPES.some(t => type.includes(t) || name.includes(t));
+}
+function daysLeft(d){
+  if(!d) return null;
+  const today = new Date(); today.setHours(0,0,0,0);
+  const end = new Date(d + "T00:00:00");
+  return Math.round((end - today) / 86400000);
+}
+document.getElementById("updated").textContent = "마지막 수집 " + DATA["수집시각"] + " · 전체 " + DATA["공고"].length + "건 중 조건에 맞는 공고만 추렸습니다";
+const list = DATA["공고"].filter(matches).sort((a,b) => (a["마감일"]||"9999").localeCompare(b["마감일"]||"9999"));
+document.getElementById("count").textContent = "(" + list.length + "건)";
+const el = document.getElementById("list");
+if(!list.length){
+  el.innerHTML = '<div class="empty">지금 조건에 맞는 수원·남양주 공고가 없습니다. 새 공고가 뜨면 이 페이지에 자동으로 나타납니다.</div>';
+} else {
+  el.innerHTML = list.map(n => {
+    const d = daysLeft(n["마감일"]);
+    const badge = d === null ? '<span class="badge check">마감일 확인 필요</span>'
+      : d < 0 ? '<span class="badge check">마감됨</span>'
+      : d <= 3 ? '<span class="badge soon">마감 D-' + d + '</span>'
+      : '<span class="badge ok">마감 D-' + d + '</span>';
+    return '<div class="notice"><a href="' + n["링크"] + '" target="_blank" rel="noopener">' + n["공고명"] + '</a>'
+      + '<div class="meta">' + regionOf(n) + ' · ' + n["기관"] + ' ' + (n["유형"]||"") + ' · 게시 ' + (n["게시일"]||"-")
+      + ' · 마감 ' + (n["마감일"]||"공고문 확인") + ' ' + badge
+      + '<br><span class="badge check">전용면적 공고문 확인 필요</span></div></div>';
+  }).join("");
+}
+</script>
+</body>
+</html>

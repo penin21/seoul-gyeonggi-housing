@@ -268,6 +268,14 @@ def build_site(notices: list[dict], report: list[dict], now: datetime) -> None:
     site = ROOT / "_site"
     site.mkdir(exist_ok=True)
     (site / "index.html").write_text(page, encoding="utf-8")
+    senior_template = ROOT / "senior_template.html"
+    if senior_template.exists():
+        senior_page = senior_template.read_text(encoding="utf-8").replace(
+            "__DATA_JSON__", data_json)
+        (ROOT / "senior.html").write_text(senior_page, encoding="utf-8")
+        senior_site = site / "senior"
+        senior_site.mkdir(exist_ok=True)
+        (senior_site / "index.html").write_text(senior_page, encoding="utf-8")
 
 
 def main() -> int:
