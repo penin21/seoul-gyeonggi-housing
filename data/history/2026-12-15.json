@@ -1,42 +1,42 @@
 {
-  "수집시각": "2026-12-15 18:23 KST",
-  "건수": 37,
+  "수집시각": "2026-12-15 20:21 KST",
+  "건수": 21,
   "소스상태": [
     {
       "소스": "LH 임대",
-      "상태": "성공",
-      "수집": 13,
-      "초": 2.4
+      "상태": "실패",
+      "이유": "URLError: <urlopen error timed out>",
+      "초": 52.5
     },
     {
       "소스": "LH 분양",
-      "상태": "성공",
-      "수집": 7,
-      "초": 2.2
+      "상태": "실패",
+      "이유": "URLError: <urlopen error timed out>",
+      "초": 52.1
     },
     {
       "소스": "GH",
       "상태": "성공",
       "수집": 5,
-      "초": 11.6
+      "초": 13.4
     },
     {
       "소스": "SH",
       "상태": "성공",
       "수집": 8,
-      "초": 32.0
+      "초": 27.6
     },
     {
       "소스": "청약홈",
       "상태": "성공",
       "수집": 9,
-      "초": 6.6
+      "초": 6.3
     },
     {
       "소스": "마이홈",
-      "상태": "실패",
-      "이유": "URLError: <urlopen error timed out>",
-      "초": 12.4
+      "상태": "성공",
+      "수집": 0,
+      "초": 5.0
     }
   ],
   "공고": [
@@ -69,46 +69,6 @@
       "마감일": "2026-12-16",
       "상태": "청약중",
       "링크": "https://www.i-sh.co.kr/app/lay2/program/S48T1581C563/www/brd/m_247/view.do?seq=313843"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[서울지역본부] 26년 4차 청년 매입임대주택 예비입주자 모집공고",
-      "지역": "서울",
-      "게시일": "2026-12-03",
-      "마감일": "2026-12-16",
-      "상태": "접수중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021160&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[서울지역본부] 26년 4차 신혼·신생아 매입임대Ⅰ 예비입주자 모집공고",
-      "지역": "서울",
-      "게시일": "2026-12-03",
-      "마감일": "2026-12-16",
-      "상태": "접수중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021156&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[서울지역본부] 26년 4차 기숙사형 청년주택 예비입주자 모집 공고",
-      "지역": "서울",
-      "게시일": "2026-12-03",
-      "마감일": "2026-12-16",
-      "상태": "접수중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021163&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[서울지역본부] 26년 4차 신혼·신생아매입임대주택Ⅱ(전세형) 예비입주자 모집공고",
-      "지역": "서울",
-      "게시일": "2026-12-03",
-      "마감일": "2026-12-16",
-      "상태": "접수중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021157&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
     },
     {
       "기관": "청약홈",
@@ -151,16 +111,6 @@
       "링크": "https://www.applyhome.co.kr/ai/aia/selectAPTLttotPblancListView.do?suplyAreaCode=%EA%B2%BD%EA%B8%B0&pageIndex=1"
     },
     {
-      "기관": "LH",
-      "유형": "분양주택",
-      "공고명": "화성동탄2 C-27블록 오피스텔 분양광고",
-      "지역": "경기",
-      "게시일": "2026-12-10",
-      "마감일": "2026-12-17",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=0000061218&ccrCnntSysDsCd=02&uppAisTpCd=05&aisTpCd=05&mi=1027"
-    },
-    {
       "기관": "GH",
       "유형": "임대·분양",
       "공고명": "('26년 2차) 기존주택 등 매입임대주택 예비입주자 모집공고",
@@ -201,36 +151,6 @@
       "링크": "https://www.i-sh.co.kr/app/lay2/program/S48T1581C563/www/brd/m_247/view.do?seq=314237"
     },
     {
-      "기관": "LH",
-      "유형": "분양주택",
-      "공고명": "[정정공고]의정부법조타운 S3블록 공공분양주택 입주자모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-14",
-      "마감일": "2026-12-18",
-      "상태": "접수중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=0000061232&ccrCnntSysDsCd=02&uppAisTpCd=05&aisTpCd=05&mi=1027"
-    },
-    {
-      "기관": "LH",
-      "유형": "분양주택",
-      "공고명": "[정정공고]의정부법조타운 S1블록 공공분양주택 입주자모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-14",
-      "마감일": "2026-12-18",
-      "상태": "접수중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=0000061233&ccrCnntSysDsCd=02&uppAisTpCd=05&aisTpCd=05&mi=1027"
-    },
-    {
-      "기관": "LH",
-      "유형": "집주인임대",
-      "공고명": "[경기남부] 집주인 임대주택 예비입주자 모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-04",
-      "마감일": "2026-12-22",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021166&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=36&mi=1026"
-    },
-    {
       "기관": "청약홈",
       "유형": "민영 분양주택",
       "공고명": "시흥 은계 에피트(조합원 취소분)(2회차)",
@@ -239,66 +159,6 @@
       "마감일": "2026-12-22",
       "상태": "공고중",
       "링크": "https://www.applyhome.co.kr/ai/aia/selectAPTLttotPblancListView.do?suplyAreaCode=%EA%B2%BD%EA%B8%B0&pageIndex=1"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[서울지역본부] 고령자 매입임대주택 예비입주자 모집공고",
-      "지역": "서울",
-      "게시일": "2026-11-24",
-      "마감일": "2026-12-23",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021105&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[서울지역본부] 일반 매입임대주택 예비입주자 모집공고",
-      "지역": "서울",
-      "게시일": "2026-11-24",
-      "마감일": "2026-12-23",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021086&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "장기전세",
-      "공고명": "[정정공고]2026 하남시 장기전세 예비입주자 모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-10",
-      "마감일": "2026-12-23",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021192&ccrCnntSysDsCd=03&uppAisTpCd=06&aisTpCd=11&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[경기북부] 2026년 기숙사형 청년주택 예비입주자 모집공고 (구리시, 남성전용)",
-      "지역": "경기",
-      "게시일": "2026-12-10",
-      "마감일": "2026-12-23",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021150&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "[경기북부] 2026년 3차 청년 매입임대주택 예비입주자 모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-10",
-      "마감일": "2026-12-23",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021154&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
-      "기관": "LH",
-      "유형": "행복주택",
-      "공고명": "[정정공고]20261207_부천시 행복주택 예비입주자 모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-10",
-      "마감일": "2026-12-23",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021191&ccrCnntSysDsCd=03&uppAisTpCd=06&aisTpCd=10&mi=1026"
     },
     {
       "기관": "GH",
@@ -321,16 +181,6 @@
       "링크": "https://www.applyhome.co.kr/ai/aia/selectAPTLttotPblancListView.do?suplyAreaCode=%EA%B2%BD%EA%B8%B0&pageIndex=1"
     },
     {
-      "기관": "LH",
-      "유형": "매입임대",
-      "공고명": "장애인 자립특화형 주택 여기가 입주자 모집공고(경기도 김포시)",
-      "지역": "경기",
-      "게시일": "2026-12-15",
-      "마감일": "2026-12-28",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=2015122300021213&ccrCnntSysDsCd=03&uppAisTpCd=13&aisTpCd=26&mi=1026"
-    },
-    {
       "기관": "SH",
       "유형": "임대",
       "공고명": "동작구 신혼부부(수요자맞춤형)주택 잔여세대 입주자 모집 공고",
@@ -349,16 +199,6 @@
       "마감일": "2027-01-05",
       "상태": "공고중",
       "링크": "https://www.applyhome.co.kr/ai/aia/selectAPTLttotPblancListView.do?suplyAreaCode=%EA%B2%BD%EA%B8%B0&pageIndex=1"
-    },
-    {
-      "기관": "LH",
-      "유형": "분양주택",
-      "공고명": "[정정공고]시흥거모 A-10블록 공공분양주택 입주자모집공고",
-      "지역": "경기",
-      "게시일": "2026-12-14",
-      "마감일": "2027-01-05",
-      "상태": "공고중",
-      "링크": "https://apply.lh.or.kr/lhapply/apply/wt/wrtanc/selectWrtancInfo.do?panId=0000061230&ccrCnntSysDsCd=02&uppAisTpCd=05&aisTpCd=05&mi=1027"
     },
     {
       "기관": "SH",
