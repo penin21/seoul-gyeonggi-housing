@@ -28,6 +28,8 @@ jobs:
           python-version: "3.12"
 
       - name: 크롤링 실행
+        env:
+          MYHOME_API_KEY: ${{ secrets.MYHOME_API_KEY }}
         run: python3 crawler.py
 
       - name: 변경 있을 때만 커밋
