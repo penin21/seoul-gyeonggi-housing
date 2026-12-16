@@ -432,9 +432,9 @@ def fetch_deadlines(jobs: list[tuple[str, str, str]]) -> list[str]:
 # data/attach_cache.json 에 캐시해 커밋한다.
 ATTACH_EXTS = (".pdf", ".hwpx", ".hwp", ".xlsx")
 ATTACH_MAX_BYTES = 8 * 1024 * 1024
-ATTACH_MAX_FILES = 40          # 한 번 실행에서 내려받는 파일 상한
+ATTACH_MAX_FILES = 60          # 한 번 실행에서 처리하는 파일 상한(캐시 포함)
 ATTACH_CACHE_PATH = ROOT / "data" / "attach_cache.json"
-ATTACH_PARSER_VERSION = 3  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
+ATTACH_PARSER_VERSION = 5  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
 _ATTACH_SKIP = ("신청서", "동의서", "서식", "위임장", "개인정보", "qna",
                 "유의사항", "포스터", "평면도", "확인서", "사업계획서",
                 "제출서류", "양식", "사진")
@@ -1038,11 +1038,84 @@ def _units_from_listing_rows(lines: list[str]) -> list[dict]:
     return [{"주택형": "", "전용면적": area, "가격": price}]
 
 
-def parse_attachment(name: str, data: bytes) -> list[dict]:
-    """첨부파일 형식에 맞춰 주택형별 상세를 뽑는다. 실패하면 예외."""
+# 공고문 본문에서 공급 주택유형을 판정한다. 제목·유형에 표기가 없어도
+# "다세대·다가구주택 등을 매입하여 임대"처럼 본문이 빌라급 전용임을
+# 밝히는 공고를 걸러내기 위함이다. 아파트가 함께 공급되면 유지한다.
+_DOC_VILLA = re.compile(r"다세대|다가구|연립|빌라(?!지|트)")
+_DOC_SUPPLY_CTX = ("매입", "공급", "임대하는", "임대주택", "대상 주택",
+                   "대상주택", "주택유형", "주택 유형", "건설", "분양")
+# 자격·제외 문구의 유형 언급은 공급 구성이 아니므로 근거로 쓰지 않는다.
+_DOC_SKIP_CTX = ("제외", "신청자격", "자격요건", "자격 요건", "기입주",
+                 "기 입주", "무주택", "소유", "해당되지", "신청할 수 없",
+                 "배점", "가점", "청약통장", "소득", "자산", "선정방법",
+                 "선정 방법")
+
+
+def housing_type_verdict(text: str) -> str:
+    """공고문 텍스트 → "빌라전용" | "아파트포함" | ""(판정 불가).
+
+    공급 주택유형을 말하는 문장만 근거로 쓴다. 그런 문장 중 하나라도
+    아파트를 언급하면 아파트포함, 아파트 언급 없이 다세대·다가구·
+    연립·빌라만 언급하면 빌라전용이다.
+    """
+    villa = False
+    for sent in re.split(r"(?<=[.。])\s+|\n|\|", text):
+        if not any(k in sent for k in _DOC_SUPPLY_CTX):
+            continue
+        if any(k in sent for k in _DOC_SKIP_CTX):
+            continue
+        if "아파트" in sent:
+            return "아파트포함"
+        if _DOC_VILLA.search(sent):
+            villa = True
+    return "빌라전용" if villa else ""
+
+
+# 공급 계층이 신혼부부·예비신혼부부·한부모가족뿐인 공고 판정.
+# 사용자는 미혼이라 신청할 수 없다. 청년 등 다른 계층이 함께 있으면 유지.
+_LAYER_NEWLYWED = ("신혼부부", "예비신혼", "한부모")
+_LAYER_OTHER = ("청년", "대학생", "고령자", "주거급여", "일반공급",
+                "다자녀", "국가유공자", "장애인", "기초생활", "차상위",
+                "사회초년생", "무주택세대구성원인 일반")
+_LAYER_CTX = ("공급", "신청자격", "신청 자격", "계층", "대상자", "모집대상",
+              "모집 대상", "특별공급", "우선공급", "일반공급")
+
+
+def newlywed_only_verdict(text: str) -> str:
+    """공고문 텍스트 → "신혼전용" | "타계층포함" | ""(판정 불가).
+
+    공급·신청자격 맥락 문장에서 계층 언급을 모아, 신혼·한부모만 있고
+    청년·일반공급 등 다른 계층이 전혀 없을 때만 신혼전용으로 본다.
+    우선공급 언급만으로는 제외하지 않는다(다른 계층 문장이 있으면 유지).
+    """
+    newlywed = other = False
+    for sent in re.split(r"(?<=[.。])\s+|\n|\|", text):
+        if not any(k in sent for k in _LAYER_CTX):
+            continue
+        if any(k in sent for k in _LAYER_NEWLYWED):
+            newlywed = True
+        if any(k in sent for k in _LAYER_OTHER):
+            other = True
+    if other:
+        return "타계층포함"
+    return "신혼전용" if newlywed else ""
+
+
+def is_newlywed_only_title(n: dict) -> bool:
+    """제목·유형만으로 신혼·한부모 전용이 확실한 공고인지 본다."""
+    title, kind = n.get("공고명", ""), n.get("유형", "")
+    if "청년" in title or "일반" in title:
+        return False
+    if "신혼희망" in title or "신혼희망" in kind:
+        return True  # 신혼희망타운 행복주택은 신혼·예비신혼·한부모만
+    return "신혼부부" in title or "한부모" in title
+
+
+def parse_attachment_full(name: str, data: bytes) -> tuple[list[dict], str, str]:
+    """첨부파일에서 (주택형별 상세, 주택유형 판정, 계층 판정)을 뽑는다."""
     ext = os.path.splitext(name.lower())[1]
     if ext == ".xlsx":
-        return _xlsx_units(data)
+        return _xlsx_units(data), "", ""
     if ext == ".pdf":
         text = _pdf_text(data)
     elif ext == ".hwpx":
@@ -1053,7 +1126,13 @@ def parse_attachment(name: str, data: bytes) -> list[dict]:
         raise ValueError(f"지원하지 않는 첨부 형식 {ext}")
     if len(text.strip()) < 200:
         raise ValueError("첨부에서 텍스트를 거의 추출하지 못함")
-    return units_from_doc_text(text)
+    return (units_from_doc_text(text), housing_type_verdict(text),
+            newlywed_only_verdict(text))
+
+
+def parse_attachment(name: str, data: bytes) -> list[dict]:
+    """첨부파일 형식에 맞춰 주택형별 상세를 뽑는다. 실패하면 예외."""
+    return parse_attachment_full(name, data)[0]
 
 
 def _apply_doc_units(n: dict, doc_units: list[dict]) -> bool:
@@ -1110,7 +1189,11 @@ def _apply_doc_units(n: dict, doc_units: list[dict]) -> bool:
 
 
 def enrich_from_attachments(notices: list[dict]) -> dict:
-    """평형·가격이 빈 공고의 첨부 공고문을 읽어 채운다 (캐시 사용)."""
+    """첨부 공고문을 읽어 평형·가격을 채우고 주택유형을 판정한다 (캐시 사용).
+
+    평형·가격이 이미 있어도, 제목·유형에 아파트 표기가 없으면 공고문
+    본문으로 빌라 전용 여부를 판정한다(판정은 n["_주택유형판정"]).
+    """
     stats = {"대상": 0, "채움": 0, "다운로드": 0, "캐시": 0, "실패": 0}
     cache: dict = {}
     if ATTACH_CACHE_PATH.exists():
@@ -1118,19 +1201,28 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
             cache = json.loads(ATTACH_CACHE_PATH.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             cache = {}
-    jobs = []  # (공고, 첨부)
+    jobs = []  # (우선순위, 공고, 첨부) — 평형·가격 채움이 판정 전용보다 먼저
     for n in notices:
         attach = n.pop("_첨부", []) or []
-        if n.get("평형") and n.get("가격"):
-            continue
+        filled = bool(n.get("평형") and n.get("가격"))
         chosen = choose_attachments(attach)
-        if chosen:
+        if not chosen:
+            continue
+        if filled:
+            # 판정 전용이면 공고문 1개만 읽는다 (주택목록은 유형 정보 없음)
+            docs = [a for a in chosen
+                    if not a["파일명"].lower().endswith(".xlsx")]
+            chosen = docs[:1]
+            if not chosen:
+                continue
+        else:
             stats["대상"] += 1
             # 주택목록(xlsx)의 구체 금액을 먼저, 공고문 비율 조건은 뒤에
             chosen.sort(key=lambda a: 0 if a["파일명"].lower()
                         .endswith(".xlsx") else 1)
-            jobs.extend((n, a) for a in chosen)
-    jobs = jobs[:ATTACH_MAX_FILES]
+        jobs.extend((1 if filled else 0, n, a) for a in chosen)
+    jobs.sort(key=lambda j: j[0])
+    jobs = [(n, a) for _, n, a in jobs[:ATTACH_MAX_FILES]]
 
     def fresh(entry: dict) -> bool:
         if entry.get("파서버전") != ATTACH_PARSER_VERSION:
@@ -1138,36 +1230,53 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
         checked = parse_date(entry.get("확인일", ""))
         if not checked:
             return False
-        limit = 30 if entry.get("상세") else 7
+        limit = 30 if entry.get("상세") or entry.get("주택유형판정") \
+            or entry.get("계층판정") else 7
         return (TODAY - checked).days <= limit
 
     def one(job):
         n, a = job
         entry = cache.get(a["url"])
         if entry and fresh(entry):
-            return n, a, entry.get("상세") or [], True, entry.get("사유", "")
+            return (n, a, entry.get("상세") or [],
+                    entry.get("주택유형판정", ""), entry.get("계층판정", ""),
+                    True, entry.get("사유", ""))
         try:
             data = fetch_bytes(a["url"], referer=n.get("링크", ""))
-            units = parse_attachment(a["파일명"], data)
+            units, verdict, layer = parse_attachment_full(a["파일명"], data)
             reason = "" if units else "공고문에서 평형·가격 패턴을 찾지 못함"
         except (ValueError, zipfile.BadZipFile) as e:
-            units, reason = [], str(e)[:160]
+            units, verdict, layer, reason = [], "", "", str(e)[:160]
         except Exception as e:  # 네트워크 오류는 캐시하지 않고 다음에 재시도
-            return n, a, [], False, f"다운로드 실패 {type(e).__name__}"
+            return n, a, [], "", "", False, f"다운로드 실패 {type(e).__name__}"
         cache[a["url"]] = {"파일명": a["파일명"], "확인일": TODAY.isoformat(),
                            "파서버전": ATTACH_PARSER_VERSION,
-                           "상세": units, "사유": reason}
-        return n, a, units, False, reason
+                           "상세": units, "주택유형판정": verdict,
+                           "계층판정": layer, "사유": reason}
+        return n, a, units, verdict, layer, False, reason
 
     if jobs:
         with ThreadPoolExecutor(max_workers=4) as ex:
             results = list(ex.map(one, jobs))
         filled = set()
-        for n, a, units, from_cache, reason in results:
+        for n, a, units, verdict, layer, from_cache, reason in results:
             stats["캐시" if from_cache else "다운로드"] += 1
+            # 첨부가 여럿이면 아파트포함이 빌라전용보다 우선한다
+            if verdict == "아파트포함":
+                n["_주택유형판정"] = "아파트포함"
+            elif verdict == "빌라전용" and \
+                    n.get("_주택유형판정") != "아파트포함":
+                n["_주택유형판정"] = "빌라전용"
+            # 첨부가 여럿이면 타계층포함이 신혼전용보다 우선한다
+            if layer == "타계층포함":
+                n["_계층판정"] = "타계층포함"
+            elif layer == "신혼전용" and \
+                    n.get("_계층판정") != "타계층포함":
+                n["_계층판정"] = "신혼전용"
             if not units:
-                stats["실패"] += 1
-                print(f"[공고문] {n['기관']} {a['파일명'][:50]}: {reason}")
+                if reason and "다운로드 실패" in reason:
+                    stats["실패"] += 1
+                    print(f"[공고문] {n['기관']} {a['파일명'][:50]}: {reason}")
             elif _apply_doc_units(n, units):
                 filled.add(id(n))
         stats["채움"] = len(filled)
@@ -1629,15 +1738,32 @@ def _myhome_fetch_json(url: str, region: str, deadline: float):
 
 
 def _previous_myhome(region: str) -> tuple[list[dict], str | None]:
-    """이전 실행(data/notices.json)의 마이홈 공고 중 아직 유효한 것.
+    """이전 실행의 마이홈 공고 중 아직 유효한 것.
 
+    data/notices.json을 먼저 보고, 그 실행이 마이홈 실패로 공고가 이미
+    빠진 상태면 data/history/의 최근 파일까지 거슬러 올라가 마지막으로
+    성공한 수집분을 찾는다. (실패 실행이 notices.json을 덮어써 유지할
+    공고 자체가 사라지는 경우를 막는다.)
     기준 시각은 마이홈이 마지막으로 성공(또는 부분 성공)한 수집 시각이며
     MYHOME_KEEP_HOURS를 넘으면 유지하지 않는다. 유지가 반복돼도 기준
     시각이 갱신되지 않으므로 오래된 공고가 무한히 남지 않는다.
     """
+    candidates = [ROOT / "data" / "notices.json"]
     try:
-        prev = json.loads((ROOT / "data" / "notices.json")
-                          .read_text(encoding="utf-8"))
+        candidates += sorted((ROOT / "data" / "history").glob("*.json"),
+                             reverse=True)
+    except Exception:
+        pass
+    for path in candidates:
+        items, base = _previous_myhome_from(path, region)
+        if items:
+            return items, base
+    return [], None
+
+
+def _previous_myhome_from(path, region: str) -> tuple[list[dict], str | None]:
+    try:
+        prev = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return [], None
     entry = next((s for s in prev.get("소스상태", [])
@@ -1803,10 +1929,15 @@ def collect() -> tuple[list[dict], list[dict]]:
         started = time.time()
         try:
             items = fn()
-            kept = excluded = 0
+            kept = excluded = newlywed_excluded = 0
             for it in items:
                 if is_villa(it):
                     excluded += 1
+                    continue
+                if is_newlywed_only_title(it):
+                    newlywed_excluded += 1
+                    print(f"[제외] 신혼·한부모 전용: {it['기관']} "
+                          f"{it['공고명']}")
                     continue
                 key = (it["기관"], it["공고명"], it["게시일"])
                 if key in seen:
@@ -1825,6 +1956,8 @@ def collect() -> tuple[list[dict], list[dict]]:
             if excluded:
                 entry["빌라제외"] = excluded
                 print(f"[제외] {name}: 빌라·연립·다세대 {excluded}건")
+            if newlywed_excluded:
+                entry["신혼제외"] = newlywed_excluded
             if (kept == 0 or partial) and SOURCE_DIAG.get(name):
                 entry["진단"] = SOURCE_DIAG[name][:500]
             report.append(entry)
@@ -1839,17 +1972,43 @@ def collect() -> tuple[list[dict], list[dict]]:
     started = time.time()
     try:
         stats = enrich_from_attachments(notices)
-        if stats["대상"]:
-            report.append({"소스": "공고문", "상태": "성공",
-                           "수집": stats["채움"],
-                           "초": round(time.time() - started, 1)})
+        # 공고문 본문이 다세대·다가구·연립·빌라 전용이거나
+        # 신혼·예비신혼·한부모 전용으로 확인된 공고 제외
+        villa_docs = [n for n in notices
+                      if n.get("_주택유형판정") == "빌라전용"]
+        newlywed_docs = [n for n in notices
+                         if n.get("_계층판정") == "신혼전용"
+                         and n not in villa_docs]
+        if villa_docs or newlywed_docs:
+            drop = {id(n) for n in villa_docs + newlywed_docs}
+            notices = [n for n in notices if id(n) not in drop]
+            for n in villa_docs:
+                print(f"[제외] 공고문 주택유형: {n['기관']} {n['공고명']}")
+            for n in newlywed_docs:
+                print(f"[제외] 공고문 신혼·한부모 전용: {n['기관']} "
+                      f"{n['공고명']}")
+        for n in notices:
+            n.pop("_주택유형판정", None)
+            n.pop("_계층판정", None)
+        if stats["대상"] or villa_docs or newlywed_docs:
+            entry = {"소스": "공고문", "상태": "성공",
+                     "수집": stats["채움"],
+                     "초": round(time.time() - started, 1)}
+            if villa_docs:
+                entry["빌라제외"] = len(villa_docs)
+            if newlywed_docs:
+                entry["신혼제외"] = len(newlywed_docs)
+            report.append(entry)
             print(f"[공고문] 대상 {stats['대상']}건 중 {stats['채움']}건 채움 "
                   f"(다운로드 {stats['다운로드']}, 캐시 {stats['캐시']}, "
-                  f"실패 {stats['실패']})")
+                  f"실패 {stats['실패']}, 빌라제외 {len(villa_docs)}, "
+                  f"신혼제외 {len(newlywed_docs)})")
     except Exception as e:  # 첨부 파싱 실패가 전체 수집을 죽이면 안 된다
         print(f"[경고] 첨부 공고문 파싱 실패: {e}", file=sys.stderr)
         for n in notices:
             n.pop("_첨부", None)
+            n.pop("_주택유형판정", None)
+            n.pop("_계층판정", None)
     return notices, report
 
 
