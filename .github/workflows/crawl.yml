@@ -27,6 +27,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: PDF 파서 설치 (무료, 첨부 공고문용)
+        run: pip install --quiet "pypdf>=4,<7"
+
       - name: 크롤링 실행
         env:
           MYHOME_API_KEY: ${{ secrets.MYHOME_API_KEY }}
