@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """서울·경기 청약 공고 수집기.
 
-표준 라이브러리만 사용한다. 소스별로 파서를 분리했고, 한 소스가 실패해도
+표준 라이브러리만 사용한다(PDF 텍스트 추출만 선택적 pypdf, 없으면
+첨부 PDF를 건너뛴다). 소스별로 파서를 분리했고, 한 소스가 실패해도
 나머지는 계속 수집한다. 결과는 data/notices.json 과
 data/history/YYYY-MM-DD.json (KST) 에 저장하고, 정적 index.html 을 생성한다.
 
@@ -23,16 +24,22 @@ data/history/YYYY-MM-DD.json (KST) 에 저장하고, 정적 index.html 을 생�
 """
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import http.client
+import io
 import json
 import os
 import re
+import struct
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
+import zlib
+from xml.etree import ElementTree
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -66,7 +73,8 @@ def fetch(url: str, referer: str | None = None, timeout: int = TIMEOUT,
                 return raw.decode(charset)
             except (UnicodeDecodeError, LookupError):
                 return raw.decode("utf-8", errors="ignore")
-        except (http.client.RemoteDisconnected, TimeoutError,
+        except (http.client.RemoteDisconnected, http.client.IncompleteRead,
+                TimeoutError,
                 urllib.error.URLError) as e:
             last_exc = e
             if attempt < retries:
@@ -220,7 +228,7 @@ def _range_won(values: list[int]) -> str:
     vals = sorted({v for v in values if v})
     if not vals:
         return ""
-    if len(vals) == 1:
+    if len(vals) == 1 or fmt_won(vals[0]) == fmt_won(vals[-1]):
         return fmt_won(vals[0])
     return f"{fmt_won(vals[0])}~{fmt_won(vals[-1])}"
 
@@ -349,7 +357,7 @@ def detail_from_text(n: dict, text: str, extra: str = "") -> None:
     # 전용면적 수치/범위
     areas = []
     for m in re.finditer(r"전용\s*면적[^0-9]{0,12}(\d+(?:\.\d+)?)"
-                         r"(?:\s*[~∼-]\s*(\d+(?:\.\d+)?))?\s*㎡", text):
+                         r"(?:\s*[~∼～-]\s*(\d+(?:\.\d+)?))?\s*㎡", text):
         areas.append(m.group(1))
         if m.group(2):
             areas.append(m.group(2))
@@ -392,18 +400,19 @@ def detail_from_text(n: dict, text: str, extra: str = "") -> None:
 
 
 
-def fetch_details(jobs: list[tuple[str, str, str]]) -> list[tuple[str, str, list]]:
-    """(링크, referer, 게시일) -> (마감일, 본문텍스트, 주택형별상세) 병렬 조회."""
+def fetch_details(jobs: list[tuple[str, str, str]]) -> list[tuple]:
+    """(링크, referer, 게시일) -> (마감일, 본문, 주택형별상세, 첨부목록)."""
     def one(job):
         link, referer, posted = job
         try:
             detail = fetch(link, referer=referer)
             text = page_text(detail)
             return (extract_deadline(text, parse_date(posted)), text,
-                    units_from_tables(detail))
+                    units_from_tables(detail),
+                    attachments_from_page(detail, link))
         except Exception as e:
             print(f"[경고] 상세 실패 {link[:60]}: {e}", file=sys.stderr)
-            return "", "", []
+            return "", "", [], []
     if not jobs:
         return []
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -411,7 +420,769 @@ def fetch_details(jobs: list[tuple[str, str, str]]) -> list[tuple[str, str, list
 
 
 def fetch_deadlines(jobs: list[tuple[str, str, str]]) -> list[str]:
-    return [d for d, _, _ in fetch_details(jobs)]
+    return [d for d, _, _, _ in fetch_details(jobs)]
+
+
+
+# ------------------------------------------------------- 첨부 공고문 파싱
+# 평형·가격이 상세 화면에 없는 공고(GH·SH·LH 매입임대 등)는 첨부
+# 공고문(pdf/hwpx/hwp)과 공급주택목록(xlsx)을 내려받아 표·패턴으로
+# 읽는다. 특정 공고 값을 하드코딩하지 않는 범용 파서이며, 확신 없는
+# 값은 채우지 않는다. 같은 파일을 매시간 다시 받지 않도록 결과를
+# data/attach_cache.json 에 캐시해 커밋한다.
+ATTACH_EXTS = (".pdf", ".hwpx", ".hwp", ".xlsx")
+ATTACH_MAX_BYTES = 8 * 1024 * 1024
+ATTACH_MAX_FILES = 40          # 한 번 실행에서 내려받는 파일 상한
+ATTACH_CACHE_PATH = ROOT / "data" / "attach_cache.json"
+ATTACH_PARSER_VERSION = 3  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
+_ATTACH_SKIP = ("신청서", "동의서", "서식", "위임장", "개인정보", "qna",
+                "유의사항", "포스터", "평면도", "확인서", "사업계획서",
+                "제출서류", "양식", "사진")
+
+
+def attachments_from_page(page: str, base_url: str) -> list[dict]:
+    """상세 페이지 HTML에서 첨부파일 (파일명, 다운로드 URL) 목록을 뽑는다.
+
+    기관별 다운로드 방식:
+      - GH: ?mode=download&articleNo=..&attachNo=.. 직접 링크
+      - LH: javascript:fileDownLoad('파일id') -> /lhapply/lhFile.do?fileid=
+      - SH: initParam.downList JSON -> /app/com/file/innoFD.do?brdId=..
+      - 그 외: .pdf/.hwpx/.hwp/.xlsx 로 끝나는 직접 링크
+    """
+    found: dict[str, str] = {}
+
+    def add(name: str, url: str) -> None:
+        name = re.sub(r"\s+", " ", name).strip()
+        if url and name.lower().endswith(ATTACH_EXTS):
+            found.setdefault(url, name)
+
+    for href, inner in re.findall(r'<a[^>]+href="([^"]*)"[^>]*>(.*?)</a>',
+                                  page, re.S | re.I):
+        text = clean(inner)
+        m = re.search(r"([^\s]+\.(?:pdf|hwpx|hwp|xlsx))", text, re.I)
+        if not m:
+            continue
+        name = m.group(1)
+        href = html_lib.unescape(href)
+        lh = re.search(r"fileDownLoad\('(\d+)'\)", href)
+        if lh:
+            add(name, "https://apply.lh.or.kr/lhapply/lhFile.do"
+                      f"?fileid={lh.group(1)}")
+        elif "mode=download" in href or href.lower().split("?")[0] \
+                .endswith(ATTACH_EXTS):
+            add(name, urllib.parse.urljoin(base_url, href))
+    m = re.search(r"initParam\.downList\s*=\s*(\[.*?\]);", page, re.S)
+    if m:
+        try:
+            for item in json.loads(m.group(1)):
+                name = item.get("oriFileNm", "")
+                q = urllib.parse.urlencode({
+                    "brdId": item.get("brdId", ""), "seq": item.get("seq", ""),
+                    "fileTp": item.get("fileTp", "A"),
+                    "fileSeq": item.get("fileSeq", "")})
+                add(name, f"https://www.i-sh.co.kr/app/com/file/innoFD.do?{q}")
+        except (ValueError, AttributeError):
+            pass
+    return [{"파일명": name, "url": url} for url, name in found.items()]
+
+
+def choose_attachments(attach: list[dict]) -> list[dict]:
+    """공고문 1개 + 공급주택목록 1개까지 고른다. 서식류는 제외한다."""
+    def ext_rank(a):
+        return {".pdf": 0, ".hwpx": 1, ".hwp": 2, ".xlsx": 3}[
+            os.path.splitext(a["파일명"].lower())[1]]
+
+    docs, lists = [], []
+    for a in attach:
+        name = a["파일명"].lower()
+        if any(k in name for k in _ATTACH_SKIP):
+            continue
+        if "주택목록" in name or "주택내역" in name or "공급주택" in name:
+            lists.append(a)
+        elif name.endswith((".pdf", ".hwpx", ".hwp")):
+            docs.append(a)
+    docs.sort(key=lambda a: (
+        0 if ("공고문" in a["파일명"] or "모집공고" in a["파일명"]) else 1,
+        ext_rank(a)))
+    chosen = docs[:1] + sorted(lists, key=ext_rank)[:1]
+    return chosen
+
+
+def fetch_bytes(url: str, referer: str = "") -> bytes:
+    headers = {"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9"}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read(ATTACH_MAX_BYTES + 1)
+    if len(data) > ATTACH_MAX_BYTES:
+        raise ValueError(f"첨부파일이 {ATTACH_MAX_BYTES // 1024 // 1024}MB 초과")
+    return data
+
+
+def _pdf_text(data: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise ValueError("pypdf 미설치라 PDF를 읽지 못함") from None
+    reader = PdfReader(io.BytesIO(data))
+    return "\n".join((p.extract_text() or "") for p in reader.pages[:80])
+
+
+def _hwpx_text(data: bytes) -> str:
+    """HWPX(zip+xml): 문단·표 셀 경계를 살려 본문 텍스트를 뽑는다."""
+    out = []
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        sections = sorted(n for n in z.namelist()
+                          if re.match(r"Contents/section\d+\.xml$", n))
+        if not sections:
+            raise ValueError("HWPX 본문(section.xml)이 없음")
+        for name in sections:
+            xml = z.read(name).decode("utf-8", errors="ignore")
+            for m in re.finditer(r"<hp:t[^>]*>([^<]*)</hp:t>|</hp:tc>|</hp:p>",
+                                 xml):
+                if m.group(1) is not None:
+                    out.append(html_lib.unescape(m.group(1)))
+                elif m.group(0) == "</hp:tc>":
+                    out.append(" | ")
+                else:
+                    out.append("\n")
+    return "".join(out)
+
+
+class _OleFile:
+    """HWP(구형 바이너리)용 최소 OLE 복합파일 리더 (표준 라이브러리만)."""
+
+    def __init__(self, data: bytes):
+        if data[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            raise ValueError("OLE 복합파일이 아님")
+        self.data = data
+        self.sector = 1 << struct.unpack_from("<H", data, 30)[0]
+        self.mini_sector = 1 << struct.unpack_from("<H", data, 32)[0]
+        self.mini_cutoff = struct.unpack_from("<I", data, 56)[0]
+        difat = [struct.unpack_from("<I", data, 76 + 4 * i)[0]
+                 for i in range(109)]
+        # 추가 DIFAT 섹터 체인
+        nxt = struct.unpack_from("<I", data, 68)[0]
+        seen = set()
+        while nxt < 0xFFFFFFFA and nxt not in seen:
+            seen.add(nxt)
+            sec = self._sector(nxt)
+            difat += [struct.unpack_from("<I", sec, 4 * i)[0]
+                      for i in range(self.sector // 4 - 1)]
+            nxt = struct.unpack_from("<I", sec, self.sector - 4)[0]
+        self.fat = []
+        for sid in difat:
+            if sid < 0xFFFFFFFA:
+                sec = self._sector(sid)
+                self.fat += [struct.unpack_from("<I", sec, 4 * i)[0]
+                             for i in range(self.sector // 4)]
+        first_dir = struct.unpack_from("<I", data, 48)[0]
+        dir_bytes = self._chain(first_dir)
+        entries = []
+        for off in range(0, len(dir_bytes) - 127, 128):
+            e = dir_bytes[off:off + 128]
+            name_len = struct.unpack_from("<H", e, 64)[0]
+            if name_len < 2:
+                entries.append(None)
+                continue
+            entries.append({
+                "name": e[:name_len - 2].decode("utf-16le", errors="ignore"),
+                "type": e[66],
+                "left": struct.unpack_from("<I", e, 68)[0],
+                "right": struct.unpack_from("<I", e, 72)[0],
+                "child": struct.unpack_from("<I", e, 76)[0],
+                "start": struct.unpack_from("<I", e, 116)[0],
+                "size": struct.unpack_from("<Q", e, 120)[0],
+            })
+        self.streams: dict[str, dict] = {}
+        root = next((e for e in entries if e and e["type"] == 5), None)
+        self._mini_stream = self._chain(root["start"])[:root["size"]] \
+            if root else b""
+        first_mini_fat = struct.unpack_from("<I", data, 60)[0]
+        mini_fat_bytes = self._chain(first_mini_fat) \
+            if first_mini_fat < 0xFFFFFFFA else b""
+        self.mini_fat = [struct.unpack_from("<I", mini_fat_bytes, 4 * i)[0]
+                         for i in range(len(mini_fat_bytes) // 4)]
+
+        def walk(idx: int, prefix: str) -> None:
+            if idx >= len(entries) or entries[idx] is None:
+                return
+            e = entries[idx]
+            walk(e["left"], prefix)
+            path = f"{prefix}/{e['name']}" if prefix else e["name"]
+            if e["type"] == 2:
+                self.streams[path] = e
+            if e["child"] < 0xFFFFFFFA:
+                walk(e["child"], path if e["type"] == 1 else prefix)
+            walk(e["right"], prefix)
+
+        if root and root["child"] < 0xFFFFFFFA:
+            walk(root["child"], "")
+
+    def _sector(self, sid: int) -> bytes:
+        off = 512 + sid * self.sector
+        return self.data[off:off + self.sector]
+
+    def _chain(self, start: int) -> bytes:
+        out, sid, seen = [], start, set()
+        while sid < 0xFFFFFFFA and sid not in seen and sid < len(self.fat):
+            seen.add(sid)
+            out.append(self._sector(sid))
+            sid = self.fat[sid]
+        return b"".join(out)
+
+    def read(self, path: str) -> bytes:
+        e = self.streams[path]
+        if e["size"] < self.mini_cutoff:
+            out, sid, seen = [], e["start"], set()
+            while sid < 0xFFFFFFFA and sid not in seen \
+                    and sid < len(self.mini_fat):
+                seen.add(sid)
+                off = sid * self.mini_sector
+                out.append(self._mini_stream[off:off + self.mini_sector])
+                sid = self.mini_fat[sid]
+            return b"".join(out)[:e["size"]]
+        return self._chain(e["start"])[:e["size"]]
+
+
+def _hwp_text(data: bytes) -> str:
+    """HWP 5.0 본문(BodyText) 문단 텍스트를 뽑는다.
+
+    배포용 문서는 본문이 ViewText에 암호화돼 있어 읽을 수 없다.
+    그 경우 이유를 올려 캐시에 기록하고 공고문 확인 필요로 남긴다.
+    """
+    ole = _OleFile(data)
+    header = ole.read("FileHeader")
+    flags = struct.unpack_from("<I", header, 36)[0]
+    if flags & 0b100:
+        raise ValueError("배포용 HWP(ViewText 암호화)라 본문 추출 불가")
+    if flags & 0b010:
+        raise ValueError("암호화된 HWP라 본문 추출 불가")
+    compressed = bool(flags & 0b001)
+    out = []
+    for path in sorted(p for p in ole.streams
+                       if re.match(r"BodyText/Section\d+$", p)):
+        raw = ole.read(path)
+        if compressed:
+            raw = zlib.decompress(raw, -15)
+        pos = 0
+        while pos + 4 <= len(raw):
+            head = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            tag, size = head & 0x3FF, head >> 20
+            if size == 0xFFF:
+                size = struct.unpack_from("<I", raw, pos)[0]
+                pos += 4
+            record = raw[pos:pos + size]
+            pos += size
+            if tag == 67:  # HWPTAG_PARA_TEXT
+                text = record.decode("utf-16le", errors="ignore")
+                text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
+                out.append(text.strip())
+    text = "\n".join(t for t in out if t)
+    if len(text) < 200:
+        raise ValueError("HWP 본문 텍스트가 비어 있음")
+    return text
+
+
+def _xlsx_units(data: bytes) -> list[dict]:
+    """공급주택목록 xlsx에서 전용면적·임대조건 범위를 집계한다.
+
+    주소 등 개별 주택 정보는 저장하지 않고 범위만 만든다.
+    """
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ElementTree.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall(f"{ns}si"):
+                shared.append("".join(t.text or ""
+                                      for t in si.iter(f"{ns}t")))
+        sheet_name = next((n for n in z.namelist()
+                           if re.match(r"xl/worksheets/sheet\d+\.xml$", n)),
+                          None)
+        if not sheet_name:
+            raise ValueError("xlsx 시트가 없음")
+        sheet = ElementTree.fromstring(z.read(sheet_name))
+
+    def col_idx(ref: str) -> int:
+        idx = 0
+        for ch in re.match(r"[A-Z]+", ref).group(0):
+            idx = idx * 26 + ord(ch) - 64
+        return idx - 1
+
+    rows = []
+    for row in sheet.iter(f"{ns}row"):
+        cells: dict[int, str] = {}
+        for c in row.findall(f"{ns}c"):
+            v = c.find(f"{ns}v")
+            if v is None or v.text is None:
+                continue
+            cells[col_idx(c.get("r", "A1"))] = \
+                shared[int(v.text)] if c.get("t") == "s" else v.text
+        if cells:
+            rows.append(cells)
+    header = None
+    for i, cells in enumerate(rows):
+        joined = " ".join(cells.values()).replace("\n", "").replace(" ", "")
+        if "전용" in joined and ("임대보증금" in joined
+                                 or "분양가격" in joined
+                                 or "공급금액" in joined):
+            header = (i, cells)
+            break
+    if not header:
+        raise ValueError("xlsx에서 전용면적·가격 열을 찾지 못함")
+    hi, cols = header
+
+    def find_col(*names, after=-1):
+        for j in sorted(cols):
+            if j > after and any(n in cols[j].replace("\n", "").replace(" ", "")
+                                 for n in names):
+                return j
+        return None
+
+    c_area = find_col("전용")
+    c_dep = find_col("임대보증금", "전세보증금")
+    c_rent = find_col("월임대료", "월세", after=c_dep or -1)
+    c_sale = find_col("분양가격", "공급금액", "분양가")
+
+    def numbers(col):
+        vals = []
+        for cells in rows[hi + 1:]:
+            try:
+                vals.append(float(str(cells.get(col, "")).replace(",", "")))
+            except ValueError:
+                continue
+        return [v for v in vals if v > 0]
+
+    areas = [v for v in numbers(c_area) if 5 <= v <= 300] \
+        if c_area is not None else []
+    if not areas:
+        raise ValueError("xlsx 전용면적 값이 없음")
+    area = (f"{min(areas):g}" if min(areas) == max(areas)
+            else f"{min(areas):g}~{max(areas):g}")
+    price = ""
+    if c_sale is not None and numbers(c_sale):
+        vals = [int(v) for v in numbers(c_sale)]
+        if max(vals) < 1_000_000:  # 만원 단위 표기
+            vals = [v * 10_000 for v in vals]
+        price = f"분양가 {_range_won(vals)}"
+    else:
+        bits = []
+        if c_dep is not None and numbers(c_dep):
+            bits.append(f"보증금 {_range_won([int(v) for v in numbers(c_dep)])}")
+        if c_rent is not None and numbers(c_rent):
+            bits.append(f"월 {_range_won([int(v) for v in numbers(c_rent)])}")
+        price = " · ".join(bits)
+    return [{"주택형": "", "전용면적": area, "가격": price}]
+
+
+_TYPE_TOKEN = re.compile(r"(?<![\d.])(\d{2,3})([A-Za-z]?)\s*(?:㎡\s*)?형(?![가-힣])")
+_AREA_NUM = re.compile(r"(?<![\d,])(\d{2,3}\.\d{1,4})(?![\d])")
+_MONEY_NUM = re.compile(r"(?<![\d,])(\d{1,3}(?:,\d{3})+)\s*원?")
+_DOC_SKIP_LINE = ("예시", "증액", "감액", "전환이율", "소득기준", "자산기준",
+                  "자동차", "배점", "가점", "순위", "신청자격", "자격요건")
+
+
+def units_from_doc_text(text: str) -> list[dict]:
+    """공고문 텍스트에서 주택형·전용면적·가격을 범용 패턴으로 뽑는다.
+
+    1) 주택형 표 행: 같은 행(또는 바로 다음 행들)의 전용면적과 금액을
+       짝짓는다. 모집대상 표(면적)와 임대조건 표(금액)가 따로 있어도
+       주택형으로 합친다. 임대보증금(천원) 표는 천원 단위로 읽는다.
+    2) 호실·주택목록 행: 전용면적 열 위치를 헤더로 정해 범위 집계.
+    3) 매입임대 가구형: "1형 전용면적 50㎡ 이하" 같은 면적 구간.
+    4) 시중 시세 비율·보증금 지원처럼 금액이 비율로만 적힌 임대조건.
+    확신 없는 행은 버린다.
+    """
+    text = text.replace("\x00", " ")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip()
+             for ln in text.split("\n")]
+    cheonwon = "보증금(천원)" in text.replace(" ", "")
+    units: list[dict] = []
+
+    def merge(unit: dict) -> None:
+        for u in units:
+            if u["주택형"] != unit["주택형"] or not unit["주택형"]:
+                continue
+            price_ok = not u["가격"] or not unit["가격"] \
+                or u["가격"] == unit["가격"] \
+                or u["가격"].startswith(unit["가격"]) \
+                or unit["가격"].startswith(u["가격"])
+            if price_ok:
+                u["전용면적"] = u["전용면적"] or unit["전용면적"]
+                if len(unit["가격"]) > len(u["가격"]):
+                    u["가격"] = unit["가격"]
+                return
+        units.append(unit)
+
+    def price_from_money(line: str, money: list[int]) -> str:
+        if not money:
+            return ""
+        if cheonwon and money[0] <= 600_000:
+            # 임대보증금(천원) 표: 첫 금액이 보증금 계(천원), 뒤는
+            # 계약금·잔금(천원), 보증금보다 큰 마지막 금액이 월임대료(원)
+            price = f"보증금 {fmt_won(money[0] * 1000)}"
+            if len(money) >= 3 and money[-1] > money[0] \
+                    and money[-1] >= 50_000:
+                price += f" · 월 {fmt_won(money[-1])}"
+            return price
+        big = [v for v in money if v >= 5_000_000]
+        small = [v for v in money if 50_000 <= v <= 3_000_000]
+        if big:
+            if "분양" in line and "보증금" not in line:
+                return f"분양가 {fmt_won(big[0])}"
+            price = f"보증금 {fmt_won(big[0])}"
+            if small:
+                price += f" · 월 {fmt_won(small[0])}"
+            return price
+        if small and ("월임대료" in line or "월세" in line
+                      or "임대료" in line):
+            return f"월 {fmt_won(small[0])}"
+        return ""
+
+    pending = None  # (주택형, 숫자, 남은 줄 수) — 표 행이 줄바꿈된 경우
+    for line in lines:
+        if pending and pending[2] <= 0:
+            pending = None
+        elif pending:
+            pending = (pending[0], pending[1], pending[2] - 1)
+        if "상호전환" in line or "↑" in line or "↓" in line \
+                or re.match(r"\([+-]\)", line) \
+                or re.match(r"[+-]\s*[\d,]+", line):
+            pending = None
+            continue
+        if not (3 <= len(line) <= 220) or any(k in line
+                                              for k in _DOC_SKIP_LINE):
+            continue
+        types = _TYPE_TOKEN.findall(line)
+        label = type_num = None
+        if len(types) == 1 and 10 <= int(types[0][0]) <= 200:
+            type_num = int(types[0][0])
+            label = f"{type_num}{types[0][1]}형"
+        elif not types:
+            # "16A 16.75 ..."처럼 형 없이 타입만 적힌 행
+            m = re.search(r"(?<![\dA-Za-z])(\d{2,3})([A-Z])(?![\dA-Za-z])",
+                          line)
+            if m and pending and int(m.group(1)) == pending[1]:
+                m = None  # 74형 다음 줄 74A는 같은 형의 타입 표기
+            if m and 10 <= int(m.group(1)) <= 200:
+                type_num = int(m.group(1))
+                label = f"{type_num}{m.group(2)}형"
+            else:
+                # "18㎡"처럼 대표면적만 적힌 행 (신내의료안심 등)
+                m = re.fullmatch(r"(\d{2,3})\s*㎡", line)
+                if m and 10 <= int(m.group(1)) <= 200:
+                    type_num = int(m.group(1))
+                    label = f"{type_num}형"
+        area = ""
+        money = [int(m.group(1).replace(",", ""))
+                 for m in _MONEY_NUM.finditer(line)]
+        ref_num = type_num or (pending[1] if pending else None)
+        if ref_num:
+            for m in _AREA_NUM.finditer(line):
+                v = float(m.group(1))
+                if 10 <= v <= 250 and 0.55 <= v / ref_num <= 1.45:
+                    area = f"{v:g}"
+                    break
+        price = price_from_money(line, money) \
+            if (label or pending) else ""
+        if label:
+            if area or price:
+                merge({"주택형": label, "전용면적": area, "가격": price})
+            pending = (label, type_num, 3)
+        elif pending and (area or price):
+            merge({"주택형": pending[0], "전용면적": area, "가격": price})
+            pending = (pending[0], pending[1], 3)
+
+    if not units:
+        units.extend(_units_from_listing_rows(lines))
+
+    if not units:
+        # 매입임대 가구형 면적 구간 (1형/2형/3형)
+        for line in lines:
+            m = re.search(r"([1-5])\s*형[^0-9]{0,24}전용면적\s*"
+                          r"(\d+(?:\.\d+)?)\s*㎡\s*초과\s*[~∼～-]\s*"
+                          r"(\d+(?:\.\d+)?)\s*㎡\s*이하", line)
+            if m:
+                merge({"주택형": f"{m.group(1)}형",
+                       "전용면적": f"{float(m.group(2)):g}~"
+                                   f"{float(m.group(3)):g}",
+                       "가격": ""})
+                continue
+            m = re.search(r"([1-5])\s*형[^0-9]{0,24}전용면적\s*"
+                          r"(\d+(?:\.\d+)?)\s*㎡\s*이하", line)
+            if m:
+                merge({"주택형": f"{m.group(1)}형",
+                       "전용면적": f"{float(m.group(2)):g} 이하",
+                       "가격": ""})
+                continue
+            m = re.search(r"([1-5])\s*형[^0-9]{0,24}전용면적\s*"
+                          r"(\d+(?:\.\d+)?)\s*㎡\s*초과(?!\s*[~∼～-])", line)
+            if m:
+                merge({"주택형": f"{m.group(1)}형",
+                       "전용면적": f"{float(m.group(2)):g} 초과",
+                       "가격": ""})
+
+    # 금액이 비율로만 적힌 임대조건 (매입임대·장기안심 등)
+    flat = " ".join(lines)
+    ratio_price = ""
+    m = re.search(r"시중\s*(?:전세가|시세)(?:\(감정평가액\))?\s*"
+                  r"(?:시세의|의)?\s*(\d+)\s*(?:[~∼～-]\s*(\d+))?\s*%\s*수준",
+                  flat)
+    if m:
+        kind = "전세가" if "전세가" in m.group(0) else "시세"
+        span = m.group(1) + (f"~{m.group(2)}" if m.group(2) else "")
+        ratio_price = f"시중 {kind} {span}% 수준"
+        deposits = sorted({int(v) * 10_000 for v in re.findall(
+            r"임대보증금\s*(\d{1,4})\s*만원", flat) if int(v) <= 1000})
+        if deposits:
+            ratio_price += f" (보증금 {_range_won(deposits)})"
+        rent_m = re.search(r"평균\)?\s*월\s*임대료\s*(\d{1,3})\s*만원", flat)
+        if rent_m:
+            ratio_price += f" · 월 평균 {int(rent_m.group(1)):,}만원"
+    if not ratio_price:
+        m = re.search(r"보증금의\s*(\d+)%\s*무이자\s*지원\s*"
+                      r"\(최대\s*([\d,]+)\s*(천만원|만원|억원)", flat)
+        if m:
+            cap = int(m.group(2).replace(",", "")) * {
+                "천만원": 10_000_000, "만원": 10_000,
+                "억원": 100_000_000}[m.group(3)]
+            ratio_price = (f"보증금 {m.group(1)}% 무이자 지원 "
+                           f"(최대 {fmt_won(cap)})")
+    if ratio_price:
+        if units:
+            for u in units:
+                u["가격"] = u["가격"] or ratio_price
+        else:
+            units.append({"주택형": "", "전용면적": "",
+                          "가격": ratio_price})
+
+    if not units:
+        m = re.search(r"전용면적\s*(\d+(?:\.\d+)?)\s*[~∼～-]\s*"
+                      r"(\d+(?:\.\d+)?)\s*㎡", flat)
+        if m:
+            units.append({"주택형": "",
+                          "전용면적": f"{float(m.group(1)):g}~"
+                                      f"{float(m.group(2)):g}",
+                          "가격": ""})
+    return units[:20]
+
+
+def _units_from_listing_rows(lines: list[str]) -> list[dict]:
+    """호실·주택목록 표 행들을 전용면적·가격 범위로 집계한다.
+
+    헤더에서 전용면적이 면적 열 중 몇 번째인지 정하고, 금액 열은
+    보증금(큰 금액)과 월임대료(작은 금액) 또는 분양가로 읽는다.
+    주소 등 개별 정보는 버리고 범위만 남긴다.
+    """
+    area_idx = None      # 면적 숫자들 중 전용면적 위치
+    sale_mode = False
+    areas: list[float] = []
+    deposits: list[int] = []
+    rents: list[int] = []
+    for line in lines:
+        if "분양가격" in line:
+            sale_mode = True
+        if "전용" in line and ("보증금" in line or "임대료" in line
+                               or "분양가격" in line or "공용" in line
+                               or "면적" in line):
+            # 면적 열 이름들의 순서에서 전용 위치를 센다
+            cols = re.findall(r"주거\s*전용|전용\s*면적|전용|주거\s*공용|"
+                              r"공용\s*면적|공용|합계|소계|계약\s*면적|계(?=\s)",
+                              line)
+            if cols and cols[0] == "계" and "계약금" in line:
+                cols = cols[1:]
+            for i, c in enumerate(cols):
+                if "전용" in c:
+                    area_idx = i
+                    break
+            continue
+        money = [int(m.group(1).replace(",", ""))
+                 for m in _MONEY_NUM.finditer(line)]
+        big = [v for v in money if v >= 1_000_000]
+        if not big:
+            continue
+        decimals = [float(m.group(1)) for m in _AREA_NUM.finditer(line)
+                    if 5 <= float(m.group(1)) <= 300]
+        int_areas = [float(v) for v in
+                     re.findall(r"(?<![\d.])(\d{2,3})\s*㎡", line)]
+        area = None
+        if decimals and area_idx is not None and area_idx < len(decimals):
+            area = decimals[area_idx]
+        elif len(decimals) == 1:
+            area = decimals[0]
+        elif int_areas and area_idx is not None \
+                and area_idx < len(int_areas):
+            area = int_areas[area_idx]
+        if area is None:
+            continue
+        areas.append(area)
+        deposits.append(big[0])
+        small = [v for v in money if 50_000 <= v <= 3_000_000
+                 and v != big[0]]
+        if small and not sale_mode:
+            rents.append(small[-1])
+    if not areas:
+        return []
+    area = (f"{min(areas):g}" if min(areas) == max(areas)
+            else f"{min(areas):g}~{max(areas):g}")
+    if sale_mode:
+        price = f"분양가 {_range_won(deposits)}"
+    else:
+        bits = [f"보증금 {_range_won(deposits)}"]
+        if rents:
+            bits.append(f"월 {_range_won(rents)}")
+        price = " · ".join(bits)
+    return [{"주택형": "", "전용면적": area, "가격": price}]
+
+
+def parse_attachment(name: str, data: bytes) -> list[dict]:
+    """첨부파일 형식에 맞춰 주택형별 상세를 뽑는다. 실패하면 예외."""
+    ext = os.path.splitext(name.lower())[1]
+    if ext == ".xlsx":
+        return _xlsx_units(data)
+    if ext == ".pdf":
+        text = _pdf_text(data)
+    elif ext == ".hwpx":
+        text = _hwpx_text(data)
+    elif ext == ".hwp":
+        text = _hwp_text(data)
+    else:
+        raise ValueError(f"지원하지 않는 첨부 형식 {ext}")
+    if len(text.strip()) < 200:
+        raise ValueError("첨부에서 텍스트를 거의 추출하지 못함")
+    return units_from_doc_text(text)
+
+
+def _apply_doc_units(n: dict, doc_units: list[dict]) -> bool:
+    """첨부에서 뽑은 상세를 공고에 합친다. 실제로 채웠으면 True."""
+    if not doc_units:
+        return False
+    existing = n.get("상세") or []
+    weak = existing and all(not u.get("전용면적") for u in existing)
+    if not existing or weak:
+        before = (n.get("평형"), n.get("가격"))
+        old_price = n.get("가격", "")
+        summarize_units(n, doc_units)
+        if old_price and not n.get("가격"):
+            for u in n["상세"]:
+                u["가격"] = u["가격"] or old_price
+            units = n["상세"]
+            n["상세"] = []
+            summarize_units(n, units)
+        return (n.get("평형"), n.get("가격")) != before
+    changed = False
+    by_type = {u["주택형"]: u for u in doc_units if u["주택형"]}
+    # 기존 상세의 주택형 표기(예: "16 대학생/청년")와 공고문 표기
+    # (예: "16A형")가 달라도 앞 숫자가 같으면 같은 형으로 본다.
+    by_num: dict[str, list[dict]] = {}
+    for u in doc_units:
+        m = re.match(r"(\d+)", u.get("주택형", ""))
+        if m:
+            by_num.setdefault(m.group(1), []).append(u)
+    single_price = doc_units[0]["가격"] if len(doc_units) == 1 else ""
+    for u in existing:
+        src = by_type.get(u.get("주택형", ""))
+        if src is None:
+            m = re.match(r"(\d+)", u.get("주택형", ""))
+            cands = by_num.get(m.group(1), []) if m else []
+            if cands:
+                prices = list(dict.fromkeys(
+                    c["가격"] for c in cands if c["가격"]))
+                src = {"전용면적": cands[0]["전용면적"],
+                       "가격": " / ".join(prices[:2])}
+        if src:
+            if not u.get("전용면적") and src.get("전용면적"):
+                u["전용면적"] = src["전용면적"]
+                changed = True
+            if not u.get("가격") and src.get("가격"):
+                u["가격"] = src["가격"]
+                changed = True
+        elif not u.get("가격") and single_price:
+            u["가격"] = single_price
+            changed = True
+    if changed:
+        n["상세"] = []
+        summarize_units(n, existing)
+    return changed
+
+
+def enrich_from_attachments(notices: list[dict]) -> dict:
+    """평형·가격이 빈 공고의 첨부 공고문을 읽어 채운다 (캐시 사용)."""
+    stats = {"대상": 0, "채움": 0, "다운로드": 0, "캐시": 0, "실패": 0}
+    cache: dict = {}
+    if ATTACH_CACHE_PATH.exists():
+        try:
+            cache = json.loads(ATTACH_CACHE_PATH.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            cache = {}
+    jobs = []  # (공고, 첨부)
+    for n in notices:
+        attach = n.pop("_첨부", []) or []
+        if n.get("평형") and n.get("가격"):
+            continue
+        chosen = choose_attachments(attach)
+        if chosen:
+            stats["대상"] += 1
+            # 주택목록(xlsx)의 구체 금액을 먼저, 공고문 비율 조건은 뒤에
+            chosen.sort(key=lambda a: 0 if a["파일명"].lower()
+                        .endswith(".xlsx") else 1)
+            jobs.extend((n, a) for a in chosen)
+    jobs = jobs[:ATTACH_MAX_FILES]
+
+    def fresh(entry: dict) -> bool:
+        if entry.get("파서버전") != ATTACH_PARSER_VERSION:
+            return False
+        checked = parse_date(entry.get("확인일", ""))
+        if not checked:
+            return False
+        limit = 30 if entry.get("상세") else 7
+        return (TODAY - checked).days <= limit
+
+    def one(job):
+        n, a = job
+        entry = cache.get(a["url"])
+        if entry and fresh(entry):
+            return n, a, entry.get("상세") or [], True, entry.get("사유", "")
+        try:
+            data = fetch_bytes(a["url"], referer=n.get("링크", ""))
+            units = parse_attachment(a["파일명"], data)
+            reason = "" if units else "공고문에서 평형·가격 패턴을 찾지 못함"
+        except (ValueError, zipfile.BadZipFile) as e:
+            units, reason = [], str(e)[:160]
+        except Exception as e:  # 네트워크 오류는 캐시하지 않고 다음에 재시도
+            return n, a, [], False, f"다운로드 실패 {type(e).__name__}"
+        cache[a["url"]] = {"파일명": a["파일명"], "확인일": TODAY.isoformat(),
+                           "파서버전": ATTACH_PARSER_VERSION,
+                           "상세": units, "사유": reason}
+        return n, a, units, False, reason
+
+    if jobs:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(one, jobs))
+        filled = set()
+        for n, a, units, from_cache, reason in results:
+            stats["캐시" if from_cache else "다운로드"] += 1
+            if not units:
+                stats["실패"] += 1
+                print(f"[공고문] {n['기관']} {a['파일명'][:50]}: {reason}")
+            elif _apply_doc_units(n, units):
+                filled.add(id(n))
+        stats["채움"] = len(filled)
+    # 오래된 캐시 정리 (90일 초과 또는 400건 초과 시 오래된 것부터)
+    cache = {k: v for k, v in cache.items()
+             if (parse_date(v.get("확인일", "")) or TODAY)
+             >= TODAY - timedelta(days=90)}
+    if len(cache) > 400:
+        for k in sorted(cache, key=lambda k: cache[k].get("확인일", ""))[
+                :len(cache) - 400]:
+            del cache[k]
+    ATTACH_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    ATTACH_CACHE_PATH.write_text(
+        json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    return stats
 
 
 # 빌라(연립·다세대)만 나온 공고 제외. 아파트와 섞인 공고는 남긴다.
@@ -480,7 +1251,8 @@ def crawl_lh(mi: int, label: str) -> list[dict]:
                           cells[5], cells[6], cells[7], link))
     # 상세 페이지 주택형 안내표에서 평형·가격을 채운다.
     details = fetch_details([(n["링크"], url, n["게시일"]) for n in out])
-    for n, (_, text, units) in zip(out, details):
+    for n, (_, text, units, attach) in zip(out, details):
+        n["_첨부"] = attach
         summarize_units(n, units)
         if not n["상세"] and text:
             detail_from_text(n, text)
@@ -521,12 +1293,13 @@ def crawl_gh() -> list[dict]:
     details = fetch_details([(link, base, posted)
                              for _, posted, link in candidates])
     out = []
-    for (title, posted, link), (deadline, text, units) in zip(candidates,
+    for (title, posted, link), (deadline, text, units, attach) in zip(candidates,
                                                               details):
         if not still_relevant(posted, deadline, keep_days=14):
             continue  # 마감 지난 공고 제외 (마감일 미확인분은 2주만 유지)
         n = notice("GH", "임대·분양", title, "경기",
                    posted, deadline, "공고중", link)
+        n["_첨부"] = attach
         summarize_units(n, units)
         if not n["상세"]:
             # 본문에 수치가 없으면 첨부 공고문 파일명(예: 대곡역두산위브(34형))까지 본다
@@ -643,7 +1416,7 @@ def crawl_sh() -> list[dict]:
         details = fetch_details(
             [(link, SH_BOARD + "/list.do", posted)
              for _, posted, link in board_items])
-        for (title, posted, link), (deadline, text, units) in zip(
+        for (title, posted, link), (deadline, text, units, attach) in zip(
                 board_items, details):
             if not still_relevant(posted, deadline, keep_days=30):
                 continue
@@ -661,6 +1434,7 @@ def crawl_sh() -> list[dict]:
                 target = notice("SH", _sh_kind(title), title, "서울",
                                 posted, deadline, "공고중", link)
                 out.append(target)
+            target["_첨부"] = attach
             summarize_units(target, units)
             if not target["상세"]:
                 detail_from_text(target, text, extra=text)
@@ -715,7 +1489,8 @@ def crawl_applyhome() -> list[dict]:
             time.sleep(0.3)
     # 상세의 공급금액표(주택형=전용면적, 공급금액 만원 단위)에서 채운다.
     details = fetch_details([(n["링크"], base, n["게시일"]) for n in out])
-    for n, (_, text, units) in zip(out, details):
+    for n, (_, text, units, attach) in zip(out, details):
+        n["_첨부"] = attach
         summarize_units(n, units)
         if not n["상세"] and text:
             detail_from_text(n, text)
@@ -897,6 +1672,35 @@ def _drop_superseded(notices: list[dict]) -> list[dict]:
             or (n["기관"], key(n["공고명"])) not in corrected]
 
 
+def _dedupe_cross_source(notices: list[dict]) -> list[dict]:
+    """마이홈이 LH 등 원기관 공고를 다시 실어 생기는 중복을 합친다.
+
+    같은 지역·마감일(없으면 게시일)에 제목이 같으면 같은 공고로 보고,
+    원기관 행(직접 신청 링크·접수 상태)을 남긴다. 남긴 행에 평형·가격이
+    비어 있으면 중복 행(주로 마이홈)의 값을 가져온다.
+    """
+    def key(n: dict):
+        title = re.sub(r"[^0-9A-Za-z가-힣]", "", n["공고명"])
+        return (title, n["지역"], n["마감일"] or n["게시일"])
+
+    kept: dict = {}
+    order: list = []
+    for n in notices:
+        k = key(n)
+        if k not in kept:
+            kept[k] = n
+            order.append(k)
+            continue
+        cur = kept[k]
+        # 마이홈 행보다 원기관 행을 우선한다.
+        primary, dup = (n, cur) if cur["기관"] == "마이홈" and n["기관"] != "마이홈" else (cur, n)
+        for field in ("평형", "가격", "상세"):
+            if not primary.get(field) and dup.get(field):
+                primary[field] = dup[field]
+        kept[k] = primary
+    return [kept[k] for k in order]
+
+
 def collect() -> tuple[list[dict], list[dict]]:
     notices, report = [], []
     seen = set()
@@ -929,8 +1733,22 @@ def collect() -> tuple[list[dict], list[dict]]:
                            "이유": f"{type(e).__name__}: {e}"[:200],
                            "초": round(time.time() - started, 1)})
             print(f"[실패] {name}: {type(e).__name__}: {e}", file=sys.stderr)
-    notices = _drop_superseded(notices)
+    notices = _dedupe_cross_source(_drop_superseded(notices))
     notices.sort(key=lambda n: (n["마감일"] or "9999", n["게시일"]))
+    started = time.time()
+    try:
+        stats = enrich_from_attachments(notices)
+        if stats["대상"]:
+            report.append({"소스": "공고문", "상태": "성공",
+                           "수집": stats["채움"],
+                           "초": round(time.time() - started, 1)})
+            print(f"[공고문] 대상 {stats['대상']}건 중 {stats['채움']}건 채움 "
+                  f"(다운로드 {stats['다운로드']}, 캐시 {stats['캐시']}, "
+                  f"실패 {stats['실패']})")
+    except Exception as e:  # 첨부 파싱 실패가 전체 수집을 죽이면 안 된다
+        print(f"[경고] 첨부 공고문 파싱 실패: {e}", file=sys.stderr)
+        for n in notices:
+            n.pop("_첨부", None)
     return notices, report
 
 
