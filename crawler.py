@@ -1600,54 +1600,149 @@ def parse_myhome(payload, region: str) -> list[dict]:
     return out
 
 
+MYHOME_TIMEOUT = 15          # 호출 1회 타임아웃(초)
+MYHOME_ATTEMPTS = 3          # 페이지당 최대 시도(백오프 2초, 4초)
+MYHOME_BUDGET = 100          # 마이홈 전체 시간 상한(초)
+MYHOME_KEEP_HOURS = 72       # 실패 시 이전 공고를 유지할 최대 나이
+
+
+def _myhome_fetch_json(url: str, region: str, deadline: float):
+    """재시도하며 JSON 응답을 받는다. 오류에 URL(인증키)을 넣지 않는다."""
+    last = "TimeoutError"
+    for attempt in range(MYHOME_ATTEMPTS):
+        remain = deadline - time.monotonic()
+        if remain <= 1:
+            break
+        try:
+            text = fetch(url, timeout=max(1, min(MYHOME_TIMEOUT, int(remain))),
+                         retries=0)
+            return json.loads(text)
+        except ValueError:
+            last = "JSON 아님"
+        except Exception as e:  # URLError/타임아웃 등 일시 장애로 본다
+            last = type(e).__name__
+        if attempt < MYHOME_ATTEMPTS - 1:
+            wait = min(2 * (attempt + 1), max(0, deadline - time.monotonic()))
+            if wait > 0:
+                time.sleep(wait)
+    raise RuntimeError(f"마이홈 API 호출 실패({region}): {last}")
+
+
+def _previous_myhome(region: str) -> tuple[list[dict], str | None]:
+    """이전 실행(data/notices.json)의 마이홈 공고 중 아직 유효한 것.
+
+    기준 시각은 마이홈이 마지막으로 성공(또는 부분 성공)한 수집 시각이며
+    MYHOME_KEEP_HOURS를 넘으면 유지하지 않는다. 유지가 반복돼도 기준
+    시각이 갱신되지 않으므로 오래된 공고가 무한히 남지 않는다.
+    """
+    try:
+        prev = json.loads((ROOT / "data" / "notices.json")
+                          .read_text(encoding="utf-8"))
+    except Exception:
+        return [], None
+    entry = next((s for s in prev.get("소스상태", [])
+                  if s.get("소스") == "마이홈"), {})
+    base = entry.get("이전수집시각") or (
+        prev.get("수집시각") if entry.get("상태") in ("성공", "부분 성공")
+        else None)
+    if not base:
+        return [], None
+    try:
+        base_dt = datetime.strptime(base, "%Y-%m-%d %H:%M KST") \
+            .replace(tzinfo=KST)
+    except (ValueError, TypeError):
+        return [], None
+    if datetime.now(KST) - base_dt > timedelta(hours=MYHOME_KEEP_HOURS):
+        return [], None
+    out = []
+    for n in prev.get("공고", []):
+        if n.get("기관") != "마이홈" or n.get("지역") != region:
+            continue
+        dl = parse_date(n.get("마감일", ""))
+        if dl and dl < TODAY:  # 마감 지난 공고는 유지하지 않는다
+            continue
+        kept = {k: v for k, v in n.items() if not k.startswith("_")}
+        for field in ("기관", "유형", "공고명", "지역", "게시일", "마감일",
+                      "상태", "링크", "평형", "가격", "상세"):
+            kept.setdefault(field, "")
+        out.append(kept)
+    return out, base
+
+
 def crawl_myhome() -> list[dict]:
     key = os.environ.get("MYHOME_API_KEY", "").strip()
     if not key:
         raise RuntimeError("MYHOME_API_KEY 미설정 — GitHub Secret 등록 필요")
+    SOURCE_DIAG.pop("마이홈", None)
+    SOURCE_PARTIAL.pop("마이홈", None)
     # 공공데이터포털 키는 인코딩/디코딩 두 형태가 발급된다. 이미
     # 퍼센트 인코딩된 키는 그대로, 아니면 인코딩해서 넣는다.
     key_q = key if "%" in key else urllib.parse.quote(key, safe="")
-    out = []
+    deadline = time.monotonic() + MYHOME_BUDGET
+    out: list[dict] = []
+    ok_regions: list[str] = []
+    failures: list[str] = []
+    kept_prev = 0
+    base_time: str | None = None
     for brtc, region in MYHOME_REGIONS.items():
-        for page_no in range(1, 11):
-            q = urllib.parse.urlencode({
-                "brtcCode": brtc, "numOfRows": 100, "pageNo": page_no,
-                "_type": "json",
-            })
-            url = f"{MYHOME_API}?serviceKey={key_q}&{q}"
-            try:
-                text = fetch(url, timeout=20)
-            except Exception as e:
-                # URL(인증키 포함)이 오류 메시지에 새지 않게 한다.
-                raise RuntimeError(
-                    f"마이홈 API 호출 실패({region}): {type(e).__name__}"
-                ) from None
-            try:
-                payload = json.loads(text)
-            except ValueError:
-                raise RuntimeError(
-                    f"마이홈 API 응답이 JSON이 아님({region})") from None
-            raw = _myhome_items(payload)
-            items = parse_myhome(payload, region)
-            out.extend(items)
-            body = ((payload.get("response") or {}).get("body")
-                    if isinstance(payload, dict) else None) or {}
-            header = ((payload.get("response") or {}).get("header")
-                      if isinstance(payload, dict) else None) or {}
-            diag = (f"{region} totalCount={body.get('totalCount')} "
-                    f"원본={len(raw)}건 유지={len(items)}건 "
-                    f"resultCode={header.get('resultCode')} "
-                    f"resultMsg={header.get('resultMsg')}")
-            if raw:
-                diag += f" 필드={','.join(sorted(raw[0]))[:300]}"
-            SOURCE_DIAG["마이홈"] = (SOURCE_DIAG.get("마이홈", "")
-                                    + " | " + diag).strip(" |")
-            if len(_myhome_items(payload)) < 100:
-                break
+        region_items: list[dict] = []
+        try:
+            for page_no in range(1, 11):
+                q = urllib.parse.urlencode({
+                    "brtcCode": brtc, "numOfRows": 100, "pageNo": page_no,
+                    "_type": "json",
+                })
+                url = f"{MYHOME_API}?serviceKey={key_q}&{q}"
+                payload = _myhome_fetch_json(url, region, deadline)
+                raw = _myhome_items(payload)  # API 오류 코드면 예외
+                items = parse_myhome(payload, region)
+                region_items.extend(items)
+                body = ((payload.get("response") or {}).get("body")
+                        if isinstance(payload, dict) else None) or {}
+                header = ((payload.get("response") or {}).get("header")
+                          if isinstance(payload, dict) else None) or {}
+                diag = (f"{region} totalCount={body.get('totalCount')} "
+                        f"원본={len(raw)}건 유지={len(items)}건 "
+                        f"resultCode={header.get('resultCode')} "
+                        f"resultMsg={header.get('resultMsg')}")
+                if raw:
+                    diag += f" 필드={','.join(sorted(raw[0]))[:300]}"
+                SOURCE_DIAG["마이홈"] = (SOURCE_DIAG.get("마이홈", "")
+                                        + " | " + diag).strip(" |")
+                if len(raw) < 100:
+                    break
+            ok_regions.append(region)
+            out.extend(region_items)
+        except Exception as e:
+            # 한 지역 실패가 다른 지역 결과를 버리지 않게 격리한다.
+            # 중간 페이지까지 받은 공고는 살리고, 없으면 이전 공고로 메운다.
+            failures.append(str(e)[:120])
+            if region_items:
+                out.extend(region_items)
+            else:
+                prev_items, base = _previous_myhome(region)
+                if prev_items:
+                    out.extend(prev_items)
+                    kept_prev += len(prev_items)
+                    base_time = base_time or base
+    if failures:
+        if not out:
+            raise RuntimeError(" / ".join(failures))
+        reason = " / ".join(failures)
+        if kept_prev:
+            reason += f" — 이전 공고 {kept_prev}건 유지"
+        SOURCE_PARTIAL["마이홈"] = {
+            "상태": "부분 성공" if ok_regions else "실패·이전 유지",
+            "이유": reason[:300],
+        }
+        if base_time:
+            SOURCE_PARTIAL["마이홈"]["이전수집시각"] = base_time
     return out
 
 
 SOURCE_DIAG: dict[str, str] = {}
+# 소스가 부분적으로만 성공했을 때 collect()가 상태 표기에 반영한다.
+SOURCE_PARTIAL: dict[str, dict] = {}
 
 SOURCES = [
     ("LH 임대", lambda: crawl_lh(1026, "임대")),
@@ -1721,13 +1816,19 @@ def collect() -> tuple[list[dict], list[dict]]:
                 kept += 1
             entry = {"소스": name, "상태": "성공", "수집": kept,
                      "초": round(time.time() - started, 1)}
+            partial = SOURCE_PARTIAL.get(name)
+            if partial:
+                entry["상태"] = partial["상태"]
+                entry["이유"] = partial["이유"]
+                if partial.get("이전수집시각"):
+                    entry["이전수집시각"] = partial["이전수집시각"]
             if excluded:
                 entry["빌라제외"] = excluded
                 print(f"[제외] {name}: 빌라·연립·다세대 {excluded}건")
-            if kept == 0 and SOURCE_DIAG.get(name):
+            if (kept == 0 or partial) and SOURCE_DIAG.get(name):
                 entry["진단"] = SOURCE_DIAG[name][:500]
             report.append(entry)
-            print(f"[성공] {name}: {kept}건")
+            print(f"[{entry['상태']}] {name}: {kept}건")
         except Exception as e:  # 한 소스 실패가 전체를 죽이면 안 된다
             report.append({"소스": name, "상태": "실패",
                            "이유": f"{type(e).__name__}: {e}"[:200],
