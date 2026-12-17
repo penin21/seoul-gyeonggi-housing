@@ -50,7 +50,7 @@
 <table>
   <thead><tr>
     <th>기관</th><th>지역</th><th class="hide-m">유형</th><th>공고명</th>
-    <th class="hide-m">게시일</th><th>마감일</th><th class="hide-m">상태</th>
+    <th class="hide-m">게시일</th><th>접수기간</th><th class="hide-m">상태</th>
   </tr></thead>
   <tbody id="rows"></tbody>
 </table>
@@ -101,11 +101,19 @@ function render() {
     (!q || n["공고명"].includes(q)));
   document.getElementById("rows").innerHTML = list.map(n => {
     const left = daysLeft(n["마감일"]);
-    const dl = n["마감일"]
-      ? esc(n["마감일"]) + (left !== null && left >= 0 && left <= 3
-          ? ' <span class="soon">마감 임박 D-' + left + "</span>"
-          : left !== null && left >= 0 ? " (D-" + left + ")" : "")
+    const short = d => d && d.length >= 10 ? d.slice(5) : d;
+    const period = n["접수시작일"] && n["마감일"] &&
+        n["접수시작일"] !== n["마감일"]
+      ? '<span title="접수 ' + esc(n["접수시작일"]) + " ~ " +
+        esc(n["마감일"]) + '">접수 ' + esc(short(n["접수시작일"])) +
+        "~" + esc(short(n["마감일"])) + "</span>"
+      : n["마감일"] ? esc(n["마감일"])
+      : n["접수시작일"] ? "접수 " + esc(short(n["접수시작일"])) + "~"
       : "-";
+    const dl = period + (left !== null && left >= 0 && left <= 3
+          ? ' <span class="soon">마감 임박 D-' + left + "</span>"
+          : left !== null && left >= 0 && n["마감일"]
+            ? " (D-" + left + ")" : "");
     const units = n["상세"] || [];
     const detailBody = units.length
       ? "<table><tr><th>주택형</th><th>전용면적</th><th>가격</th></tr>" +
