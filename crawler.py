@@ -1101,14 +1101,27 @@ def newlywed_only_verdict(text: str) -> str:
     return "신혼전용" if newlywed else ""
 
 
+# 제목에 이 계층이 함께 표기되면 전용 공고가 아니므로 유지한다.
+_TITLE_OTHER_LAYER = ("청년", "일반", "대학생", "고령자", "국가유공자",
+                      "장애인", "기초생활", "차상위", "사회초년생", "주거급여")
+# 제목 자체가 이 계층 전용임을 나타내는 표기(미혼인 사용자는 신청 불가).
+_TITLE_EXCLUDED_LAYER = ("신혼", "신생아", "다자녀", "한부모")
+
+
 def is_newlywed_only_title(n: dict) -> bool:
-    """제목·유형만으로 신혼·한부모 전용이 확실한 공고인지 본다."""
+    """제목·유형만으로 신혼·신생아·다자녀·한부모 전용이 확실한지 본다.
+
+    청년·일반 등 다른 계층이 함께 표기되면 유지하고, 일반 분양 공고
+    안에 특별공급·우선공급으로만 언급된 경우도 제외하지 않는다.
+    """
     title, kind = n.get("공고명", ""), n.get("유형", "")
-    if "청년" in title or "일반" in title:
+    if any(k in title or k in kind for k in _TITLE_OTHER_LAYER):
         return False
     if "신혼희망" in title or "신혼희망" in kind:
-        return True  # 신혼희망타운 행복주택은 신혼·예비신혼·한부모만
-    return "신혼부부" in title or "한부모" in title
+        return True  # 신혼희망타운은 신혼·예비신혼·한부모만
+    if "특별공급" in title or "우선공급" in title:
+        return False  # 분양 공고 안의 우선 배정 언급일 수 있다
+    return any(k in title for k in _TITLE_EXCLUDED_LAYER)
 
 
 def parse_attachment_full(name: str, data: bytes) -> tuple[list[dict], str, str]:
@@ -1936,7 +1949,7 @@ def collect() -> tuple[list[dict], list[dict]]:
                     continue
                 if is_newlywed_only_title(it):
                     newlywed_excluded += 1
-                    print(f"[제외] 신혼·한부모 전용: {it['기관']} "
+                    print(f"[제외] 신혼·다자녀 전용: {it['기관']} "
                           f"{it['공고명']}")
                     continue
                 key = (it["기관"], it["공고명"], it["게시일"])
