@@ -139,8 +139,12 @@ _DATE_RE = re.compile(
     r"(?:(\d{4}|\d{2})\s*[.\-/년]\s*)?(\d{1,2})\s*[.\-/월]\s*(\d{1,2})\s*일?")
 
 
-def extract_deadline(text: str, posted: date | None = None) -> str:
-    """상세 본문에서 접수 마감일(YYYY-MM-DD)을 찾는다. 못 찾으면 ''."""
+def extract_period(text: str, posted: date | None = None) -> tuple[str, str]:
+    """상세 본문에서 접수기간 (시작일, 마감일)을 찾는다. 못 찾으면 ('', '').
+
+    순위별로 날짜가 나뉜 공고(예: 1순위 12.21, 일반공급 12.23)는
+    가장 이른 날이 시작일, 가장 늦은 날이 마감일이다.
+    """
     for kw in _DEADLINE_KEYWORDS:
         start = 0
         while True:
@@ -148,8 +152,12 @@ def extract_deadline(text: str, posted: date | None = None) -> str:
             if i < 0:
                 break
             segment = text[i:i + 220]
-            # 다음 항목(□, ■, 당첨자발표 등)이 나오면 거기서 끊는다
-            cut = re.search(r"[□■]|당첨자\s*발표|서류\s*제출|계약\s*체결", segment[10:])
+            # 다음 항목(□, ■, 당첨자발표 등)이 나오면 거기서 끊는다.
+            # 신청자격 문구의 출생일 기준(예: 1961.11.24 이전 출생)을
+            # 접수일로 오인하지 않게 신청자격·임대기간에서도 끊는다.
+            cut = re.search(
+                r"[□■]|당첨자\s*발표|서류\s*제출|계약\s*체결|신청자격|임대기간",
+                segment[10:])
             if cut:
                 segment = segment[:10 + cut.start()]
             dates = []
@@ -169,19 +177,35 @@ def extract_deadline(text: str, posted: date | None = None) -> str:
                     if posted and mo < posted.month - 6:
                         y += 1
                 try:
-                    dates.append(date(y, mo, d))
+                    found = date(y, mo, d)
                 except ValueError:
                     continue
+                # 게시일과 너무 동떨어진 날짜(출생일 기준, 9999.01.01 등)는
+                # 접수기간이 아니다.
+                if posted and not (posted - timedelta(days=62) <= found
+                                   <= posted + timedelta(days=550)):
+                    continue
+                dates.append(found)
             if dates:
-                return max(dates).isoformat()
+                return min(dates).isoformat(), max(dates).isoformat()
             start = i + len(kw)
-    return ""
+    return "", ""
 
 
-def notice(org, kind, title, region, posted, deadline, status, link):
+def extract_deadline(text: str, posted: date | None = None) -> str:
+    """상세 본문에서 접수 마감일(YYYY-MM-DD)을 찾는다. 못 찾으면 ''."""
+    return extract_period(text, posted)[1]
+
+
+def notice(org, kind, title, region, posted, deadline, status, link,
+           start=""):
+    s, p, d = parse_date(start), parse_date(posted), parse_date(deadline)
+    if not s or (d and s > d) or (p and s < p - timedelta(days=14)):
+        start = ""  # 날짜가 아니거나 게시일·마감일과 안 맞으면 버린다
     return {
         "기관": org, "유형": kind, "공고명": title, "지역": region,
-        "게시일": norm_date(posted), "마감일": norm_date(deadline),
+        "게시일": norm_date(posted), "접수시작일": norm_date(start),
+        "마감일": norm_date(deadline),
         "상태": status, "링크": link,
         # 평형: 주택형 이름과 전용면적을 구분한 요약 (예: "51형(전용 51.37㎡)")
         # 가격: 분양가 또는 임대보증금·월임대료 요약 (범위면 범위)
@@ -401,18 +425,19 @@ def detail_from_text(n: dict, text: str, extra: str = "") -> None:
 
 
 def fetch_details(jobs: list[tuple[str, str, str]]) -> list[tuple]:
-    """(링크, referer, 게시일) -> (마감일, 본문, 주택형별상세, 첨부목록)."""
+    """(링크, referer, 게시일) -> (접수시작일, 마감일, 본문, 상세, 첨부)."""
     def one(job):
         link, referer, posted = job
         try:
             detail = fetch(link, referer=referer)
             text = page_text(detail)
-            return (extract_deadline(text, parse_date(posted)), text,
+            start, deadline = extract_period(text, parse_date(posted))
+            return (start, deadline, text,
                     units_from_tables(detail),
                     attachments_from_page(detail, link))
         except Exception as e:
             print(f"[경고] 상세 실패 {link[:60]}: {e}", file=sys.stderr)
-            return "", "", [], []
+            return "", "", "", [], []
     if not jobs:
         return []
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -420,7 +445,21 @@ def fetch_details(jobs: list[tuple[str, str, str]]) -> list[tuple]:
 
 
 def fetch_deadlines(jobs: list[tuple[str, str, str]]) -> list[str]:
-    return [d for d, _, _, _ in fetch_details(jobs)]
+    return [d for _, d, _, _, _ in fetch_details(jobs)]
+
+
+def _set_period(n: dict, start: str, deadline: str) -> None:
+    """비어 있는 접수시작일·마감일을 채운다. 시작>마감이면 시작일은 버린다."""
+    if deadline and not n.get("마감일") and parse_date(deadline):
+        n["마감일"] = norm_date(deadline)
+    s, d = parse_date(start), parse_date(n.get("마감일", ""))
+    posted = parse_date(n.get("게시일", ""))
+    # 접수 시작이 게시일보다 한참 앞이면 본문 오기·다른 날짜로 본다.
+    # (예: GH 남양주 장기전세 본문 "`26.11.14 ~ 12.17", 게시 12-04)
+    if s and posted and s < posted - timedelta(days=14):
+        s = None
+    if s and not n.get("접수시작일") and (d is None or s <= d):
+        n["접수시작일"] = s.isoformat()
 
 
 
@@ -434,7 +473,7 @@ ATTACH_EXTS = (".pdf", ".hwpx", ".hwp", ".xlsx")
 ATTACH_MAX_BYTES = 8 * 1024 * 1024
 ATTACH_MAX_FILES = 60          # 한 번 실행에서 처리하는 파일 상한(캐시 포함)
 ATTACH_CACHE_PATH = ROOT / "data" / "attach_cache.json"
-ATTACH_PARSER_VERSION = 7  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
+ATTACH_PARSER_VERSION = 8  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
 _ATTACH_SKIP = ("신청서", "동의서", "서식", "위임장", "개인정보", "qna",
                 "유의사항", "포스터", "평면도", "확인서", "사업계획서",
                 "제출서류", "양식", "사진")
@@ -1205,11 +1244,13 @@ def _xlsx_housing_verdict(data: bytes) -> str:
     return ""
 
 
-def parse_attachment_full(name: str, data: bytes) -> tuple[list[dict], str, str]:
-    """첨부파일에서 (주택형별 상세, 주택유형 판정, 계층 판정)을 뽑는다."""
+def parse_attachment_full(name: str, data: bytes,
+                          posted: date | None = None) \
+        -> tuple[list[dict], str, str, tuple[str, str]]:
+    """첨부파일에서 (주택형별 상세, 주택유형 판정, 계층 판정, 접수기간)."""
     ext = os.path.splitext(name.lower())[1]
     if ext == ".xlsx":
-        return _xlsx_units(data), _xlsx_housing_verdict(data), ""
+        return _xlsx_units(data), _xlsx_housing_verdict(data), "", ("", "")
     if ext == ".pdf":
         text = _pdf_text(data)
     elif ext == ".hwpx":
@@ -1222,7 +1263,7 @@ def parse_attachment_full(name: str, data: bytes) -> tuple[list[dict], str, str]
         raise ValueError("첨부에서 텍스트를 거의 추출하지 못함")
     units = units_from_doc_text(text)
     return (units, housing_type_verdict(text, units),
-            newlywed_only_verdict(text))
+            newlywed_only_verdict(text), extract_period(text, posted))
 
 
 def parse_attachment(name: str, data: bytes) -> list[dict]:
@@ -1337,27 +1378,34 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
         if entry and fresh(entry):
             return (n, a, entry.get("상세") or [],
                     entry.get("주택유형판정", ""), entry.get("계층판정", ""),
+                    (entry.get("접수시작일", ""), entry.get("접수마감일", "")),
                     True, entry.get("사유", ""))
         try:
             data = fetch_bytes(a["url"], referer=n.get("링크", ""))
-            units, verdict, layer = parse_attachment_full(a["파일명"], data)
+            units, verdict, layer, period = parse_attachment_full(
+                a["파일명"], data, parse_date(n.get("게시일", "")))
             reason = "" if units else "공고문에서 평형·가격 패턴을 찾지 못함"
         except (ValueError, zipfile.BadZipFile) as e:
-            units, verdict, layer, reason = [], "", "", str(e)[:160]
+            units, verdict, layer, period = [], "", "", ("", "")
+            reason = str(e)[:160]
         except Exception as e:  # 네트워크 오류는 캐시하지 않고 다음에 재시도
-            return n, a, [], "", "", False, f"다운로드 실패 {type(e).__name__}"
+            return (n, a, [], "", "", ("", ""), False,
+                    f"다운로드 실패 {type(e).__name__}")
         cache[a["url"]] = {"파일명": a["파일명"], "확인일": TODAY.isoformat(),
                            "파서버전": ATTACH_PARSER_VERSION,
                            "상세": units, "주택유형판정": verdict,
-                           "계층판정": layer, "사유": reason}
-        return n, a, units, verdict, layer, False, reason
+                           "계층판정": layer, "접수시작일": period[0],
+                           "접수마감일": period[1], "사유": reason}
+        return n, a, units, verdict, layer, period, False, reason
 
     if jobs:
         with ThreadPoolExecutor(max_workers=4) as ex:
             results = list(ex.map(one, jobs))
         filled = set()
-        for n, a, units, verdict, layer, from_cache, reason in results:
+        for n, a, units, verdict, layer, period, from_cache, reason \
+                in results:
             stats["캐시" if from_cache else "다운로드"] += 1
+            _set_period(n, period[0], period[1])
             # 첨부가 여럿이면 아파트포함이 비아파트전용보다 우선한다
             if verdict == "아파트포함":
                 n["_주택유형판정"] = "아파트포함"
@@ -1463,8 +1511,9 @@ def crawl_lh(mi: int, label: str) -> list[dict]:
                           cells[5], cells[6], cells[7], link))
     # 상세 페이지 주택형 안내표에서 평형·가격을 채운다.
     details = fetch_details([(n["링크"], url, n["게시일"]) for n in out])
-    for n, (_, text, units, attach) in zip(out, details):
+    for n, (start, deadline, text, units, attach) in zip(out, details):
         n["_첨부"] = attach
+        _set_period(n, start, deadline)
         summarize_units(n, units)
         if not n["상세"] and text:
             detail_from_text(n, text)
@@ -1505,12 +1554,12 @@ def crawl_gh() -> list[dict]:
     details = fetch_details([(link, base, posted)
                              for _, posted, link in candidates])
     out = []
-    for (title, posted, link), (deadline, text, units, attach) in zip(candidates,
-                                                              details):
+    for (title, posted, link), (start, deadline, text, units, attach) \
+            in zip(candidates, details):
         if not still_relevant(posted, deadline, keep_days=14):
             continue  # 마감 지난 공고 제외 (마감일 미확인분은 2주만 유지)
         n = notice("GH", "임대·분양", title, "경기",
-                   posted, deadline, "공고중", link)
+                   posted, deadline, "공고중", link, start=start)
         n["_첨부"] = attach
         summarize_units(n, units)
         if not n["상세"]:
@@ -1628,8 +1677,8 @@ def crawl_sh() -> list[dict]:
         details = fetch_details(
             [(link, SH_BOARD + "/list.do", posted)
              for _, posted, link in board_items])
-        for (title, posted, link), (deadline, text, units, attach) in zip(
-                board_items, details):
+        for (title, posted, link), (start, deadline, text, units, attach) \
+                in zip(board_items, details):
             if not still_relevant(posted, deadline, keep_days=30):
                 continue
             matched = None
@@ -1638,13 +1687,12 @@ def crawl_sh() -> list[dict]:
                     matched = it
                     break
             if matched is not None:
-                if deadline and not matched["마감일"]:
-                    matched["마감일"] = deadline
+                _set_period(matched, start, deadline)
                 matched["링크"] = link  # 공고문 상세로 연결
                 target = matched
             else:
                 target = notice("SH", _sh_kind(title), title, "서울",
-                                posted, deadline, "공고중", link)
+                                posted, deadline, "공고중", link, start=start)
                 out.append(target)
             target["_첨부"] = attach
             summarize_units(target, units)
@@ -1682,7 +1730,12 @@ def crawl_applyhome() -> list[dict]:
                 # 지역, 주택구분, 분양/임대, 주택명, 시공사, 문의처,
                 # 모집공고일, 청약기간, 당첨자발표, ...
                 period = cells[7]
+                start = period.split("~")[0].strip() if "~" in period else ""
                 deadline = period.split("~")[-1].strip() if "~" in period else ""
+                if not parse_date(start) or (
+                        parse_date(deadline)
+                        and parse_date(start) > parse_date(deadline)):
+                    start = ""
                 dl = parse_date(deadline)
                 if dl and dl < TODAY:
                     continue  # 청약 마감 지난 공고 제외
@@ -1695,14 +1748,15 @@ def crawl_applyhome() -> list[dict]:
                                   f"&pblancNo={pb.group(1)}")
                 out.append(notice("청약홈", f"{cells[1]} {cells[2]}", cells[3],
                                   area, cells[6], deadline, "공고중",
-                                  detail_url))
+                                  detail_url, start=start))
             if not page_has_open:
                 break  # 이 페이지가 전부 마감이면 다음 페이지도 마감
             time.sleep(0.3)
     # 상세의 공급금액표(주택형=전용면적, 공급금액 만원 단위)에서 채운다.
     details = fetch_details([(n["링크"], base, n["게시일"]) for n in out])
-    for n, (_, text, units, attach) in zip(out, details):
+    for n, (start, deadline, text, units, attach) in zip(out, details):
         n["_첨부"] = attach
+        _set_period(n, start, deadline)
         summarize_units(n, units)
         if not n["상세"] and text:
             detail_from_text(n, text)
@@ -1771,9 +1825,12 @@ def parse_myhome(payload, region: str) -> list[dict]:
         if house_ty and house_ty not in kind:
             # 주택유형(아파트/연립/다세대 등)을 유형에 붙여 빌라 제외에 쓴다.
             kind = f"{kind}·{house_ty}"
-        posted = _first(item, ("rcritPblancDe", "pblancDe", "beginDe",
-                               "registDe", "frstRegistDe", "pblancBeginDe",
-                               "rcritBeginDe", "beginDt", "pblancDt"))
+        posted = _first(item, ("rcritPblancDe", "pblancDe",
+                               "registDe", "frstRegistDe", "pblancDt"))
+        # 접수 시작일 후보(beginDe 등). 문서 표가 비어 폭넓게 받는다.
+        start = _first(item, ("beginDe", "rcritBeginDe", "applyBeginDe",
+                              "prsntmBeginDe", "rceptBeginDe",
+                              "reqstBeginDe", "pblancBeginDe", "beginDt"))
         deadline = _first(item, ("endDe", "rcritEndDe", "prsntmEndDe",
                                  "applyEndDe", "closDe", "pblancEndDe",
                                  "rcritClosDe", "endDt", "closDt"))
@@ -1787,8 +1844,11 @@ def parse_myhome(payload, region: str) -> list[dict]:
             link = MYHOME_LIST_URL
         status = _first(item, ("pblancSttusNm", "sttusNm", "status")) \
             or "공고중"
+        s_d, e_d = parse_date(start), parse_date(deadline)
+        if not s_d or (e_d and s_d > e_d):
+            start = ""  # 날짜가 아니거나 시작>마감이면 버린다
         n = notice("마이홈", kind, title, region,
-                   posted, deadline, status, link)
+                   posted, deadline, status, link, start=start)
         # 기본임대보증금/기본월임대료와 전용면적 필드(문서 표가 비어
         # 후보명을 폭넓게 받는다). 값 단위는 원으로 본다.
         dep = _won(_first(item, ("bassRentGtn", "rentGtn", "bassGtn",
@@ -1891,7 +1951,8 @@ def _previous_myhome_from(path, region: str) -> tuple[list[dict], str | None]:
         if dl and dl < TODAY:  # 마감 지난 공고는 유지하지 않는다
             continue
         kept = {k: v for k, v in n.items() if not k.startswith("_")}
-        for field in ("기관", "유형", "공고명", "지역", "게시일", "마감일",
+        for field in ("기관", "유형", "공고명", "지역", "게시일",
+                      "접수시작일", "마감일",
                       "상태", "링크", "평형", "가격", "상세"):
             kept.setdefault(field, "")
         out.append(kept)
@@ -2018,7 +2079,7 @@ def _dedupe_cross_source(notices: list[dict]) -> list[dict]:
         cur = kept[k]
         # 마이홈 행보다 원기관 행을 우선한다.
         primary, dup = (n, cur) if cur["기관"] == "마이홈" and n["기관"] != "마이홈" else (cur, n)
-        for field in ("평형", "가격", "상세"):
+        for field in ("평형", "가격", "상세", "접수시작일"):
             if not primary.get(field) and dup.get(field):
                 primary[field] = dup[field]
         kept[k] = primary
@@ -2076,6 +2137,8 @@ def collect() -> tuple[list[dict], list[dict]]:
                            "초": round(time.time() - started, 1)})
             print(f"[실패] {name}: {type(e).__name__}: {e}", file=sys.stderr)
     notices = _dedupe_cross_source(_drop_superseded(notices))
+    for n in notices:
+        n.setdefault("접수시작일", "")
     notices.sort(key=lambda n: (n["마감일"] or "9999", n["게시일"]))
     started = time.time()
     try:
