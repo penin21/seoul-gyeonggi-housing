@@ -434,7 +434,7 @@ ATTACH_EXTS = (".pdf", ".hwpx", ".hwp", ".xlsx")
 ATTACH_MAX_BYTES = 8 * 1024 * 1024
 ATTACH_MAX_FILES = 60          # 한 번 실행에서 처리하는 파일 상한(캐시 포함)
 ATTACH_CACHE_PATH = ROOT / "data" / "attach_cache.json"
-ATTACH_PARSER_VERSION = 6  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
+ATTACH_PARSER_VERSION = 7  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
 _ATTACH_SKIP = ("신청서", "동의서", "서식", "위임장", "개인정보", "qna",
                 "유의사항", "포스터", "평면도", "확인서", "사업계획서",
                 "제출서류", "양식", "사진")
@@ -1041,9 +1041,11 @@ def _units_from_listing_rows(lines: list[str]) -> list[dict]:
 # 공고문 본문에서 공급 주택유형을 판정한다. 제목·유형에 표기가 없어도
 # "다세대·다가구주택 등을 매입하여 임대"처럼 본문이 빌라급 전용임을
 # 밝히는 공고를 걸러내기 위함이다. 아파트가 함께 공급되면 유지한다.
-_DOC_NON_APARTMENT = re.compile(r"다세대|다가구|연립|오피스텔|빌라(?!지|트)")
+_DOC_NON_APARTMENT = re.compile(
+    r"다세대|다가구|연립|오피스텔|단독주택|도시형생활주택|빌라(?!지|트)")
 _DOC_SUPPLY_CTX = ("매입", "공급", "임대하는", "임대주택", "대상 주택",
-                   "대상주택", "주택유형", "주택 유형", "건설", "분양")
+                   "대상주택", "주택유형", "주택 유형", "건설", "분양",
+                   "용도", "용  도")
 # 자격·제외 문구의 유형 언급은 공급 구성이 아니므로 근거로 쓰지 않는다.
 _DOC_SKIP_CTX = ("제외", "신청자격", "자격요건", "자격 요건", "기입주",
                  "기 입주", "무주택", "소유", "해당되지", "신청할 수 없",
@@ -1051,12 +1053,26 @@ _DOC_SKIP_CTX = ("제외", "신청자격", "자격요건", "자격 요건", "기
                  "선정 방법")
 
 
-def housing_type_verdict(text: str) -> str:
+def _max_exclusive_area(units: list[dict] | None) -> float | None:
+    vals = []
+    for u in units or []:
+        vals += [float(v) for v in
+                 re.findall(r"\d+(?:\.\d+)?", u.get("전용면적", ""))
+                 if 5 <= float(v) <= 300]
+    return max(vals) if vals else None
+
+
+def housing_type_verdict(text: str, units: list[dict] | None = None) -> str:
     """공고문 텍스트 → "비아파트전용" | "아파트포함" | ""(판정 불가).
 
     공급 주택유형을 말하는 문장만 근거로 쓴다. 그런 문장 중 하나라도
     아파트를 언급하면 아파트포함, 아파트 언급 없이 다세대·다가구·
-    연립·빌라·오피스텔만 언급하면 비아파트전용이다.
+    연립·빌라·오피스텔·단독주택만 언급하면 비아파트전용이다.
+
+    집주인임대·특화형 매입임대처럼 민간 기존주택을 활용하는 공고는
+    공고문에 아파트 언급이 전혀 없고 공급주택 전용면적이 전부
+    40㎡ 미만 소형이면 비아파트 전용으로 본다(2026-12-17 확인:
+    경기남부 집주인임대 전용 18~36㎡, SH 특화형 청년 원룸 31~38㎡).
     """
     non_apartment = False
     for sent in re.split(r"(?<=[.。])\s+|\n|\|", text):
@@ -1068,7 +1084,15 @@ def housing_type_verdict(text: str) -> str:
             return "아파트포함"
         if _DOC_NON_APARTMENT.search(sent):
             non_apartment = True
-    return "비아파트전용" if non_apartment else ""
+    if non_apartment:
+        return "비아파트전용"
+    if "아파트" not in text and (
+            "민간소유주택" in text or "민간이 소유한 주택" in text
+            or ("특화형 매입임대" in text and "원룸" in text)):
+        max_area = _max_exclusive_area(units)
+        if max_area is not None and max_area < 40:
+            return "비아파트전용"
+    return ""
 
 
 # 공급 계층이 신혼부부·예비신혼부부·한부모가족뿐인 공고 판정.
@@ -1087,7 +1111,15 @@ def newlywed_only_verdict(text: str) -> str:
     공급·신청자격 맥락 문장에서 계층 언급을 모아, 신혼·한부모만 있고
     청년·일반공급 등 다른 계층이 전혀 없을 때만 신혼전용으로 본다.
     우선공급 언급만으로는 제외하지 않는다(다른 계층 문장이 있으면 유지).
+
+    모집단위별 공급호수가 적힌 특화형 공고에서 1인가구 공급이 0호이고
+    장애인·아동양육가구만 공급하면 "전용계층"(사용자 신청 불가)이다.
+    (2026-12-17 확인: 김포 장애인 자립특화형 여기家 6차는 장애인가구
+    1호·아동양육가구 1호·1인가구 0호)
     """
+    if re.search(r"1인\s*가구\s*\[공급호수\]\s*0호", text) and \
+            re.search(r"(장애인|아동양육)가구\s*\[공급호수\]\s*[1-9]", text):
+        return "전용계층"
     newlywed = other = False
     for sent in re.split(r"(?<=[.。])\s+|\n|\|", text):
         if not any(k in sent for k in _LAYER_CTX):
@@ -1124,11 +1156,60 @@ def is_newlywed_only_title(n: dict) -> bool:
     return any(k in title for k in _TITLE_EXCLUDED_LAYER)
 
 
+# 제목만으로 사용자(미혼 1인, 서울 거주·과천 직장)가 신청할 수 없거나
+# 아파트가 아님이 확인되는 전용 유형. 2026-12-17 공고문 확인 근거:
+# - 도전숙(일자리연계형): 해당 지역 청년 창업자·전략산업 종사자 전용
+#   (마곡 이음스테이: 강서구 내 창업자·마곡지구 전략산업 종사자)
+# - 토지임대부 사회주택: 단독·다가구형 코리빙 (유니버설 화곡 다가구
+#   9호, 옥류서원 코리빙하우스 2세대)
+# - 의료안심주택: 만 50세 이상·의료욕구판정대상자 전용 (신내의료안심)
+_TITLE_INELIGIBLE_ONLY = ("도전숙", "토지임대부 사회주택", "의료안심주택")
+# 지방공사 "○○시 청년임대주택(행복주택) 예비입주자(우선공급)"은 해당
+# 시 거주·재학·소득근거지 연고가 필수라 타지역자는 신청 불가하다.
+# (2026-12-17 확인: 안양시 청년임대주택 우선공급) 서울·과천은 유지.
+_LOCAL_YOUTH_PRIORITY = re.compile(
+    r"^(\S+시)\s*청년임대주택.*\(우선공급\)")
+
+
+def is_ineligible_only_title(n: dict) -> bool:
+    """제목만으로 신청 불가·비아파트 전용이 확실한지 본다."""
+    title = n.get("공고명", "")
+    if any(k in title for k in _TITLE_INELIGIBLE_ONLY):
+        return True
+    m = _LOCAL_YOUTH_PRIORITY.search(title)
+    return bool(m and m.group(1) not in ("서울시", "과천시"))
+
+
+def _xlsx_housing_verdict(data: bytes) -> str:
+    """공급주택목록 xlsx의 주택유형 값으로 비아파트 전용인지 본다.
+
+    목록에 아파트가 없고 오피스텔·다가구·다세대·연립·도시형생활주택만
+    있으면 비아파트전용이다. (2026-12-17 확인: 경기북부 청년 매입임대
+    목록 오피스텔·다가구·다세대·도시형, 기숙사형 오피스텔·다가구)
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if "xl/sharedStrings.xml" not in z.namelist():
+                return ""
+            root = ElementTree.fromstring(z.read("xl/sharedStrings.xml"))
+            ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+            values = ["".join(t.text or "" for t in si.iter(f"{ns}t"))
+                      for si in root.findall(f"{ns}si")]
+    except (zipfile.BadZipFile, ElementTree.ParseError, KeyError):
+        return ""
+    types = [v.strip() for v in values if len(v.strip()) <= 12]
+    if any("아파트" in v for v in types):
+        return "아파트포함"
+    if any(_DOC_NON_APARTMENT.search(v) for v in types):
+        return "비아파트전용"
+    return ""
+
+
 def parse_attachment_full(name: str, data: bytes) -> tuple[list[dict], str, str]:
     """첨부파일에서 (주택형별 상세, 주택유형 판정, 계층 판정)을 뽑는다."""
     ext = os.path.splitext(name.lower())[1]
     if ext == ".xlsx":
-        return _xlsx_units(data), "", ""
+        return _xlsx_units(data), _xlsx_housing_verdict(data), ""
     if ext == ".pdf":
         text = _pdf_text(data)
     elif ext == ".hwpx":
@@ -1139,7 +1220,8 @@ def parse_attachment_full(name: str, data: bytes) -> tuple[list[dict], str, str]
         raise ValueError(f"지원하지 않는 첨부 형식 {ext}")
     if len(text.strip()) < 200:
         raise ValueError("첨부에서 텍스트를 거의 추출하지 못함")
-    return (units_from_doc_text(text), housing_type_verdict(text),
+    units = units_from_doc_text(text)
+    return (units, housing_type_verdict(text, units),
             newlywed_only_verdict(text))
 
 
@@ -1222,10 +1304,12 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
         if not chosen:
             continue
         if filled:
-            # 판정 전용이면 공고문 1개만 읽는다 (주택목록은 유형 정보 없음)
+            # 판정 전용이면 공고문 1개와 주택목록(xlsx 유형 판정)을 읽는다
             docs = [a for a in chosen
                     if not a["파일명"].lower().endswith(".xlsx")]
-            chosen = docs[:1]
+            lists = [a for a in chosen
+                     if a["파일명"].lower().endswith(".xlsx")]
+            chosen = docs[:1] + lists[:1]
             if not chosen:
                 continue
         else:
@@ -1283,9 +1367,9 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
             # 첨부가 여럿이면 타계층포함이 신혼전용보다 우선한다
             if layer == "타계층포함":
                 n["_계층판정"] = "타계층포함"
-            elif layer == "신혼전용" and \
+            elif layer in ("신혼전용", "전용계층") and \
                     n.get("_계층판정") != "타계층포함":
-                n["_계층판정"] = "신혼전용"
+                n["_계층판정"] = layer
             if not units:
                 if reason and "다운로드 실패" in reason:
                     stats["실패"] += 1
@@ -1958,6 +2042,11 @@ def collect() -> tuple[list[dict], list[dict]]:
                     print(f"[제외] 신혼·다자녀 전용: {it['기관']} "
                           f"{it['공고명']}")
                     continue
+                if is_ineligible_only_title(it):
+                    newlywed_excluded += 1
+                    print(f"[제외] 신청불가·비아파트 전용 유형: "
+                          f"{it['기관']} {it['공고명']}")
+                    continue
                 key = (it["기관"], it["공고명"], it["게시일"])
                 if key in seen:
                     continue
@@ -1996,7 +2085,7 @@ def collect() -> tuple[list[dict], list[dict]]:
         villa_docs = [n for n in notices
                       if n.get("_주택유형판정") == "비아파트전용"]
         newlywed_docs = [n for n in notices
-                         if n.get("_계층판정") == "신혼전용"
+                         if n.get("_계층판정") in ("신혼전용", "전용계층")
                          and n not in villa_docs]
         if villa_docs or newlywed_docs:
             drop = {id(n) for n in villa_docs + newlywed_docs}
