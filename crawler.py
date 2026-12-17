@@ -434,7 +434,7 @@ ATTACH_EXTS = (".pdf", ".hwpx", ".hwp", ".xlsx")
 ATTACH_MAX_BYTES = 8 * 1024 * 1024
 ATTACH_MAX_FILES = 60          # 한 번 실행에서 처리하는 파일 상한(캐시 포함)
 ATTACH_CACHE_PATH = ROOT / "data" / "attach_cache.json"
-ATTACH_PARSER_VERSION = 5  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
+ATTACH_PARSER_VERSION = 6  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
 _ATTACH_SKIP = ("신청서", "동의서", "서식", "위임장", "개인정보", "qna",
                 "유의사항", "포스터", "평면도", "확인서", "사업계획서",
                 "제출서류", "양식", "사진")
@@ -1041,7 +1041,7 @@ def _units_from_listing_rows(lines: list[str]) -> list[dict]:
 # 공고문 본문에서 공급 주택유형을 판정한다. 제목·유형에 표기가 없어도
 # "다세대·다가구주택 등을 매입하여 임대"처럼 본문이 빌라급 전용임을
 # 밝히는 공고를 걸러내기 위함이다. 아파트가 함께 공급되면 유지한다.
-_DOC_VILLA = re.compile(r"다세대|다가구|연립|빌라(?!지|트)")
+_DOC_NON_APARTMENT = re.compile(r"다세대|다가구|연립|오피스텔|빌라(?!지|트)")
 _DOC_SUPPLY_CTX = ("매입", "공급", "임대하는", "임대주택", "대상 주택",
                    "대상주택", "주택유형", "주택 유형", "건설", "분양")
 # 자격·제외 문구의 유형 언급은 공급 구성이 아니므로 근거로 쓰지 않는다.
@@ -1052,13 +1052,13 @@ _DOC_SKIP_CTX = ("제외", "신청자격", "자격요건", "자격 요건", "기
 
 
 def housing_type_verdict(text: str) -> str:
-    """공고문 텍스트 → "빌라전용" | "아파트포함" | ""(판정 불가).
+    """공고문 텍스트 → "비아파트전용" | "아파트포함" | ""(판정 불가).
 
     공급 주택유형을 말하는 문장만 근거로 쓴다. 그런 문장 중 하나라도
     아파트를 언급하면 아파트포함, 아파트 언급 없이 다세대·다가구·
-    연립·빌라만 언급하면 빌라전용이다.
+    연립·빌라·오피스텔만 언급하면 비아파트전용이다.
     """
-    villa = False
+    non_apartment = False
     for sent in re.split(r"(?<=[.。])\s+|\n|\|", text):
         if not any(k in sent for k in _DOC_SUPPLY_CTX):
             continue
@@ -1066,9 +1066,9 @@ def housing_type_verdict(text: str) -> str:
             continue
         if "아파트" in sent:
             return "아파트포함"
-        if _DOC_VILLA.search(sent):
-            villa = True
-    return "빌라전용" if villa else ""
+        if _DOC_NON_APARTMENT.search(sent):
+            non_apartment = True
+    return "비아파트전용" if non_apartment else ""
 
 
 # 공급 계층이 신혼부부·예비신혼부부·한부모가족뿐인 공고 판정.
@@ -1205,7 +1205,7 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
     """첨부 공고문을 읽어 평형·가격을 채우고 주택유형을 판정한다 (캐시 사용).
 
     평형·가격이 이미 있어도, 제목·유형에 아파트 표기가 없으면 공고문
-    본문으로 빌라 전용 여부를 판정한다(판정은 n["_주택유형판정"]).
+    본문으로 비아파트 전용 여부를 판정한다(판정은 n["_주택유형판정"]).
     """
     stats = {"대상": 0, "채움": 0, "다운로드": 0, "캐시": 0, "실패": 0}
     cache: dict = {}
@@ -1274,12 +1274,12 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
         filled = set()
         for n, a, units, verdict, layer, from_cache, reason in results:
             stats["캐시" if from_cache else "다운로드"] += 1
-            # 첨부가 여럿이면 아파트포함이 빌라전용보다 우선한다
+            # 첨부가 여럿이면 아파트포함이 비아파트전용보다 우선한다
             if verdict == "아파트포함":
                 n["_주택유형판정"] = "아파트포함"
-            elif verdict == "빌라전용" and \
+            elif verdict == "비아파트전용" and \
                     n.get("_주택유형판정") != "아파트포함":
-                n["_주택유형판정"] = "빌라전용"
+                n["_주택유형판정"] = "비아파트전용"
             # 첨부가 여럿이면 타계층포함이 신혼전용보다 우선한다
             if layer == "타계층포함":
                 n["_계층판정"] = "타계층포함"
@@ -1307,21 +1307,27 @@ def enrich_from_attachments(notices: list[dict]) -> dict:
     return stats
 
 
-# 빌라(연립·다세대)만 나온 공고 제외. 아파트와 섞인 공고는 남긴다.
-# 유형은 분류값이라 그대로 보고, 공고명은 "빌리지/빌라트" 같은
+# 빌라(연립·다세대)·오피스텔만 나온 공고 제외. 아파트와 섞인 공고는
+# 남긴다. 유형은 분류값이라 그대로 보고, 공고명은 "빌리지/빌라트" 같은
 # 아파트 단지명 오탐을 피한다.
-_VILLA_KIND = ("빌라", "연립", "다세대")
-_VILLA_TITLE = re.compile(
-    r"빌라(?!지|트)|연립주택|다세대주택|연립(?=[\s\(\)\[\]·,]|$)|다세대(?=[\s\(\)\[\]·,]|$)")
+_NON_APARTMENT_KIND = ("빌라", "연립", "다세대", "오피스텔")
+_NON_APARTMENT_TITLE = re.compile(
+    r"오피스텔|빌라(?!지|트)|연립주택|다세대주택|"
+    r"연립(?=[\s\(\)\[\]·,]|$)|다세대(?=[\s\(\)\[\]·,]|$)")
 
 
-def is_villa(n: dict) -> bool:
+def is_non_apartment_only(n: dict) -> bool:
+    """제목·유형만으로 비아파트 전용이 확실한지 본다."""
     kind, title = n.get("유형", ""), n.get("공고명", "")
     if "아파트" in kind or "아파트" in title:
         return False  # 아파트가 섞인 공고는 유지
-    if any(k in kind for k in _VILLA_KIND):
+    if any(k in kind for k in _NON_APARTMENT_KIND):
         return True
-    return bool(_VILLA_TITLE.search(title))
+    return bool(_NON_APARTMENT_TITLE.search(title))
+
+
+# 기존 이름 유지(외부 테스트·호출 호환).
+is_villa = is_non_apartment_only
 
 
 def still_relevant(posted_s: str, deadline_s: str, keep_days: int = 30) -> bool:
@@ -1944,7 +1950,7 @@ def collect() -> tuple[list[dict], list[dict]]:
             items = fn()
             kept = excluded = newlywed_excluded = 0
             for it in items:
-                if is_villa(it):
+                if is_non_apartment_only(it):
                     excluded += 1
                     continue
                 if is_newlywed_only_title(it):
@@ -1968,7 +1974,7 @@ def collect() -> tuple[list[dict], list[dict]]:
                     entry["이전수집시각"] = partial["이전수집시각"]
             if excluded:
                 entry["빌라제외"] = excluded
-                print(f"[제외] {name}: 빌라·연립·다세대 {excluded}건")
+                print(f"[제외] {name}: 빌라·연립·다세대·오피스텔 {excluded}건")
             if newlywed_excluded:
                 entry["신혼제외"] = newlywed_excluded
             if (kept == 0 or partial) and SOURCE_DIAG.get(name):
@@ -1985,10 +1991,10 @@ def collect() -> tuple[list[dict], list[dict]]:
     started = time.time()
     try:
         stats = enrich_from_attachments(notices)
-        # 공고문 본문이 다세대·다가구·연립·빌라 전용이거나
+        # 공고문 본문이 다세대·다가구·연립·빌라·오피스텔 전용이거나
         # 신혼·예비신혼·한부모 전용으로 확인된 공고 제외
         villa_docs = [n for n in notices
-                      if n.get("_주택유형판정") == "빌라전용"]
+                      if n.get("_주택유형판정") == "비아파트전용"]
         newlywed_docs = [n for n in notices
                          if n.get("_계층판정") == "신혼전용"
                          and n not in villa_docs]
