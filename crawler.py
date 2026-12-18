@@ -298,6 +298,28 @@ def _tables(page: str) -> list[list[list[str]]]:
     return out
 
 
+def _infer_sale_won(w: int | None, area: float | None) -> int | None:
+    """단위 표기가 믿을 수 없는 분양가 숫자를 원 단위로 환산한다.
+
+    같은 분양가라도 소스마다 원(502,000,000)·천원(502,000)·
+    만원(50,200)으로 적히고, LH 표는 "(원)"이라 적어 놓고 천원
+    값을 넣기도 한다. 전용면적당 가격(㎡당 대략 200만~4,000만원)이
+    상식 범위에 드는 배율을 고른다. 면적을 모르면 크기만으로
+    가른다(1천만 이상 원, 20만 이상 천원, 그 미만 만원).
+    """
+    if not w:
+        return None
+    if not area or area <= 0:
+        if w >= 10_000_000:
+            return w
+        return w * 1_000 if w >= 200_000 else w * 10_000
+    import math
+    center = math.log(9_000_000)  # ㎡당 약 900만원이 전형적
+    best = min((1, 1_000, 10_000),
+               key=lambda m: abs(math.log(w * m / area) - center))
+    return w * best
+
+
 _PRICE_COLS = ("평균분양가격", "분양가격", "공급금액", "분양가")
 _DEPOSIT_COLS = ("임대보증금", "전세보증금", "보증금")
 _RENT_COLS = ("월임대료", "월세")
@@ -348,10 +370,16 @@ def units_from_tables(page: str) -> list[dict]:
                 area = str(int(m.group(1)))
             price = ""
             if c_price is not None:
-                w = _won(cells[c_price])
-                # 청약홈 공급금액은 만원 단위 표기
-                if w and w < 1_000_000:
-                    w *= 10_000
+                cell = cells[c_price]
+                w = _won(cell)
+                # "5억 801만원"처럼 단위가 붙은 값은 이미 원 단위.
+                # 숫자만 있으면 원/천원/만원 중 무엇인지 면적으로 판정
+                # (청약홈 공급금액은 만원, LH 평균분양가격은 천원인 경우)
+                if w and not re.search(r"[억만]", cell):
+                    try:
+                        w = _infer_sale_won(w, float(area) if area else None)
+                    except ValueError:
+                        w = _infer_sale_won(w, None)
                 price = f"분양가 {fmt_won(w)}" if w else ""
             else:
                 dep = _won(cells[c_dep]) if c_dep is not None else None
@@ -473,7 +501,7 @@ ATTACH_EXTS = (".pdf", ".hwpx", ".hwp", ".xlsx")
 ATTACH_MAX_BYTES = 8 * 1024 * 1024
 ATTACH_MAX_FILES = 60          # 한 번 실행에서 처리하는 파일 상한(캐시 포함)
 ATTACH_CACHE_PATH = ROOT / "data" / "attach_cache.json"
-ATTACH_PARSER_VERSION = 8  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
+ATTACH_PARSER_VERSION = 9  # 파서 규칙이 바뀌면 올려 캐시를 새로 받는다
 _ATTACH_SKIP = ("신청서", "동의서", "서식", "위임장", "개인정보", "qna",
                 "유의사항", "포스터", "평면도", "확인서", "사업계획서",
                 "제출서류", "양식", "사진")
@@ -804,8 +832,11 @@ def _xlsx_units(data: bytes) -> list[dict]:
     price = ""
     if c_sale is not None and numbers(c_sale):
         vals = [int(v) for v in numbers(c_sale)]
-        if max(vals) < 1_000_000:  # 만원 단위 표기
-            vals = [v * 10_000 for v in vals]
+        # 원/천원/만원 단위 판정은 가장 큰 값·면적 기준으로 한 번만
+        top = _infer_sale_won(max(vals), max(areas))
+        if top and max(vals):
+            mult = top // max(vals)
+            vals = [v * mult for v in vals]
         price = f"분양가 {_range_won(vals)}"
     else:
         bits = []
@@ -838,7 +869,11 @@ def units_from_doc_text(text: str) -> list[dict]:
     text = text.replace("\x00", " ")
     lines = [re.sub(r"[ \t]+", " ", ln).strip()
              for ln in text.split("\n")]
-    cheonwon = "보증금(천원)" in text.replace(" ", "")
+    flat_text = text.replace(" ", "")
+    cheonwon = "보증금(천원)" in flat_text
+    # 분양가 표가 천원 단위인 공고 (예: "분양가격(천원)", "(단위:천원)")
+    sale_cheonwon = "분양" in flat_text and bool(re.search(
+        r"분양가격\(천원\)|공급금액\(천원\)|단위[:：]?천원", flat_text))
     units: list[dict] = []
 
     def merge(unit: dict) -> None:
@@ -859,6 +894,12 @@ def units_from_doc_text(text: str) -> list[dict]:
     def price_from_money(line: str, money: list[int]) -> str:
         if not money:
             return ""
+        if sale_cheonwon and "보증금" not in line:
+            # 천원 단위 분양가: 502,000 -> 5억 200만원.
+            # 계약금 등 작은 금액이 섞이면 가장 큰 값을 분양가로 본다.
+            cand = [v for v in money if 50_000 <= v <= 5_000_000]
+            if cand:
+                return f"분양가 {fmt_won(max(cand) * 1_000)}"
         if cheonwon and money[0] <= 600_000:
             # 임대보증금(천원) 표: 첫 금액이 보증금 계(천원), 뒤는
             # 계약금·잔금(천원), 보증금보다 큰 마지막 금액이 월임대료(원)
@@ -2063,27 +2104,50 @@ def _dedupe_cross_source(notices: list[dict]) -> list[dict]:
     같은 지역·마감일(없으면 게시일)에 제목이 같으면 같은 공고로 보고,
     원기관 행(직접 신청 링크·접수 상태)을 남긴다. 남긴 행에 평형·가격이
     비어 있으면 중복 행(주로 마이홈)의 값을 가져온다.
-    """
-    def key(n: dict):
-        title = re.sub(r"[^0-9A-Za-z가-힣]", "", n["공고명"])
-        return (title, n["지역"], n["마감일"] or n["게시일"])
 
-    kept: dict = {}
-    order: list = []
+    마이홈은 원기관 공고를 옮겨 실으며 제목 표기가 조금씩 다르다
+    (예: "[정정공고]2026 하남시 장기전세 예비입주자 모집공고" ↔
+    "2026년 하남시 장기전세주택 예비입주자 모집 정정공고"). 한쪽이
+    마이홈일 때만 정정·모집 같은 꼬리말과 표기 차이를 지운 제목으로
+    비교한다. 청약홈↔LH처럼 신청 경로가 다른 원기관끼리는 제목이
+    정확히 같을 때만 합친다.
+    """
+    def exact_title(n: dict) -> str:
+        return re.sub(r"[^0-9A-Za-z가-힣]", "", n["공고명"])
+
+    def loose_title(n: dict) -> str:
+        t = n["공고명"]
+        t = re.sub(r"\[?정정공고\]?|\(정정\)", "", t)
+        t = re.sub(r"(\d{4})년", r"\1", t)
+        t = t.replace("장기전세주택", "장기전세").replace("지구", "")
+        t = re.sub(r"(예비입주자|입주자)?\s*모집(공고)?$", "", t.strip())
+        t = re.sub(r"공고$", "", t.strip())
+        return re.sub(r"[^0-9A-Za-z가-힣]", "", t)
+
+    def same(a: dict, b: dict) -> bool:
+        if a["지역"] != b["지역"]:
+            return False
+        if (a["마감일"] or a["게시일"]) != (b["마감일"] or b["게시일"]):
+            return False
+        if exact_title(a) == exact_title(b):
+            return True
+        if "마이홈" in (a["기관"], b["기관"]):
+            return loose_title(a) == loose_title(b)
+        return False
+
+    kept: list[dict] = []
     for n in notices:
-        k = key(n)
-        if k not in kept:
-            kept[k] = n
-            order.append(k)
+        cur = next((k for k in kept if same(k, n)), None)
+        if cur is None:
+            kept.append(n)
             continue
-        cur = kept[k]
         # 마이홈 행보다 원기관 행을 우선한다.
         primary, dup = (n, cur) if cur["기관"] == "마이홈" and n["기관"] != "마이홈" else (cur, n)
         for field in ("평형", "가격", "상세", "접수시작일"):
             if not primary.get(field) and dup.get(field):
                 primary[field] = dup[field]
-        kept[k] = primary
-    return [kept[k] for k in order]
+        kept[kept.index(cur)] = primary
+    return kept
 
 
 def collect() -> tuple[list[dict], list[dict]]:
