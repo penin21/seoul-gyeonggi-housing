@@ -261,6 +261,22 @@ def summarize_units(n: dict, units: list[dict]) -> None:
     """주택형별 상세 목록으로 평형·가격 요약을 채운다."""
     seen, uniq = set(), []
     for u in units:
+        # 상식 검산: 보증금이 월세 6개월치도 안 되면 전환표의
+        # 절감액 같은 다른 숫자를 잘못 집은 것이다(SH 장기전세
+        # "보증금 104만원~126만원 · 월 102만원" 오류). 틀린 가격을
+        # 내보내느니 비운다.
+        price = u.get("가격", "")
+        dep_m = re.search(r"보증금\s*([\d억,\s만원~]+?)(?:·|$)", price)
+        rent_m = re.search(r"월\s*([\d억,\s만원~]+)$", price)
+        if dep_m and rent_m:
+            deps = [_won(x) for x in re.findall(
+                r"\d+억\s*[\d,]*만원|\d+억원|[\d,]+만원", dep_m.group(1))]
+            rents = [_won(x) for x in re.findall(
+                r"\d+억\s*[\d,]*만원|\d+억원|[\d,]+만원", rent_m.group(1))]
+            deps = [d for d in deps if d]
+            rents = [r for r in rents if r]
+            if deps and rents and max(deps) < min(rents) * 6:
+                u = {**u, "가격": ""}
         key = (u.get("주택형", ""), u.get("전용면적", ""), u.get("가격", ""))
         if key in seen or not any(key):
             continue
@@ -313,11 +329,22 @@ def _infer_sale_won(w: int | None, area: float | None) -> int | None:
         if w >= 10_000_000:
             return w
         return w * 1_000 if w >= 200_000 else w * 10_000
-    import math
-    center = math.log(9_000_000)  # ㎡당 약 900만원이 전형적
-    best = min((1, 1_000, 10_000),
-               key=lambda m: abs(math.log(w * m / area) - center))
-    return w * best
+        import math
+    # 서울 고가 분양은 ㎡당 3,000만~4,000만원까지 간다(영등포자이
+    # 59형 18억 3,400만원 = ㎡당 약 3,100만원). 중심을 900만원에
+    # 두면 만원 값을 천원으로 오판해 1/10로 표시하므로 중심을
+    # 1,400만원으로 올리고, ㎡당 400만원 미만(신축 분양가로는
+    # 불가능한 수준)인 배율에는 큰 벌점을 준다.
+    center = math.log(14_000_000)
+
+    def score(m):
+        per = w * m / area
+        s = abs(math.log(per) - center)
+        if per < 4_000_000 or per > 60_000_000:
+            s += 2
+        return s
+
+    return w * min((1, 1_000, 10_000), key=score)
 
 
 _PRICE_COLS = ("평균분양가격", "분양가격", "공급금액", "분양가")
