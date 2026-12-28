@@ -329,7 +329,7 @@ def _infer_sale_won(w: int | None, area: float | None) -> int | None:
         if w >= 10_000_000:
             return w
         return w * 1_000 if w >= 200_000 else w * 10_000
-        import math
+    import math
     # 서울 고가 분양은 ㎡당 3,000만~4,000만원까지 간다(영등포자이
     # 59형 18억 3,400만원 = ㎡당 약 3,100만원). 중심을 900만원에
     # 두면 만원 값을 천원으로 오판해 1/10로 표시하므로 중심을
