@@ -21,6 +21,14 @@ data/history/YYYY-MM-DD.json (KST) 에 저장하고, 정적 index.html 을 생�
     모집공고 조회 서비스)로 수집한다. 인증키는 환경변수
     MYHOME_API_KEY(GitHub Secret)로만 받고 코드에 넣지 않는다.
     키가 없으면 실패로 기록하고 건너뛴다.
+  - HUG 안심전세포털 든든전세주택 — 공지사항의 입주자모집공고
+    사전안내에서 회차·접수기간·지역별 호수를, 모집공고 페이지의
+    공고문 PDF와 주택 목록 조회에서 주택유형·보증금 범위를 읽어
+    서울·경기 물량을 공고 1건으로 만든다. 빌라·오피스텔 전용
+    제외 필터는 다른 소스와 동일하게 적용한다(아파트가 섞인
+    회차만 유지, 아파트 없는 회차는 제외).
+  - 청약홈 APT 잔여세대(무순위·임의공급·불법행위 재공급)도
+    같은 청약홈 소스에서 함께 수집한다.
 """
 from __future__ import annotations
 
@@ -80,6 +88,19 @@ def fetch(url: str, referer: str | None = None, timeout: int = TIMEOUT,
             if attempt < retries:
                 time.sleep(2 * (attempt + 1))
     raise last_exc  # type: ignore[misc]
+
+
+def fetch_post(url: str, data: dict, referer: str = "",
+               encoding: str = "utf-8", timeout: int = TIMEOUT) -> str:
+    """폼 POST 조회(HUG 주택 목록 등). 재시도 없이 한 번만 보낸다."""
+    body = urllib.parse.urlencode(data).encode()
+    headers = {"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9",
+               "Content-Type": "application/x-www-form-urlencoded"}
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, data=body, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode(encoding, errors="ignore")
 
 
 def clean(fragment: str) -> str:
@@ -553,6 +574,11 @@ def attachments_from_page(page: str, base_url: str) -> list[dict]:
     for href, inner in re.findall(r'<a[^>]+href="([^"]*)"[^>]*>(.*?)</a>',
                                   page, re.S | re.I):
         text = clean(inner)
+        href_u = html_lib.unescape(href)
+        if "getAtchmnfl.do" in href_u:
+            # 청약홈 모집공고문 보기 링크(파일명 없이 PDF 다운로드)
+            add("모집공고문.pdf", urllib.parse.urljoin(base_url, href_u))
+            continue
         m = re.search(r"([^\s]+\.(?:pdf|hwpx|hwp|xlsx))", text, re.I)
         if not m:
             continue
@@ -1820,6 +1846,48 @@ def crawl_applyhome() -> list[dict]:
             if not page_has_open:
                 break  # 이 페이지가 전부 마감이면 다음 페이지도 마감
             time.sleep(0.3)
+    # APT 잔여세대(무순위·임의공급·불법행위 재공급)는 별도 목록이라
+    # 따로 읽는다. 일반 분양 목록에는 나오지 않아 그동안 새고 있었다
+    # (예: 2026-12-28 청계 노르웨이숲 15차 무순위).
+    remndr_base = ("https://www.applyhome.co.kr/ai/aia/"
+                   "selectAPTRemndrLttotPblancListView.do")
+    for area in ("서울", "경기"):
+        for page_idx in range(1, 6):
+            q = urllib.parse.urlencode(
+                {"suplyAreaCode": area, "pageIndex": page_idx})
+            url = f"{remndr_base}?{q}"
+            page = fetch(url)
+            rows = [(r, c) for r, c in table_rows(page)
+                    if len(c) >= 8 and c[0] == area]
+            if not rows:
+                break
+            page_has_open = False
+            for row_html, cells in rows:
+                # 지역, 구분, 주택명, 시행사, 모집공고일, 청약기간,
+                # 당첨자발표, 경쟁률
+                period = cells[5]
+                start = period.split("~")[0].strip() if "~" in period else ""
+                deadline = (period.split("~")[-1].strip()
+                            if "~" in period else "")
+                dl = parse_date(deadline)
+                if dl and dl < TODAY:
+                    continue
+                page_has_open = True
+                hm = re.search(r'data-hmno="(\d+)"', row_html)
+                pb = re.search(r'data-pbno="(\d+)"', row_html)
+                detail_url = url
+                if hm and pb:
+                    detail_url = ("https://www.applyhome.co.kr/ai/aia/"
+                                  "selectAPTRemndrLttotPblancDetailView.do"
+                                  f"?houseManageNo={hm.group(1)}"
+                                  f"&pblancNo={pb.group(1)}")
+                title = re.sub(r"\s*NEW\s*$", "", cells[2]).strip()
+                out.append(notice("청약홈", f"잔여세대 {cells[1]}", title,
+                                  area, cells[4], deadline, "공고중",
+                                  detail_url, start=start))
+            if not page_has_open:
+                break
+            time.sleep(0.3)
     # 상세의 공급금액표(주택형=전용면적, 공급금액 만원 단위)에서 채운다.
     details = fetch_details([(n["링크"], base, n["게시일"]) for n in out])
     for n, (start, deadline, text, units, attach) in zip(out, details):
@@ -2098,6 +2166,146 @@ def crawl_myhome() -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------- HUG
+# 안심전세포털 든든전세주택. 공지사항 사전안내에 회차·일정·지역별
+# 호수가 있고, 모집공고 페이지에 공고문 PDF와 주택 목록 조회가 있다.
+HUG_NOTICE_LIST = "https://khug.or.kr/jeonse/web/s07/s070301.jsp"
+HUG_APPLY = "https://khug.or.kr/jeonse/web/s07/s070102.jsp"
+_HUG_TYPES = ("아파트", "다세대주택", "연립주택", "오피스텔", "빌라",
+              "다가구주택", "단독주택")
+
+
+def parse_hug_notice(text: str) -> dict:
+    """사전안내 본문 → 회차·지역별 호수·접수기간. 못 찾으면 빈 값."""
+    out = {"회차": "", "호수": {}, "접수시작일": "", "마감일": ""}
+    m = re.search(r"제\s*(\d+)\s*차\s*입주자\s*모집공고", text)
+    if m:
+        out["회차"] = m.group(1)
+    m = re.search(r"공고호수\s*:\s*[\d,]+\s*호\s*\(([^)]*)\)", text)
+    if m:
+        for region, cnt in re.findall(r"(서울|경기|인천|부산)\s*([\d,]+)\s*호",
+                                      m.group(1)):
+            out["호수"][region] = int(cnt.replace(",", ""))
+    m = re.search(
+        r"공고일정\s*:\s*'?(\d{2})\.(\d{1,2})\.(\d{1,2})[^~]*~"
+        r"\s*'?(\d{2})\.(\d{1,2})\.(\d{1,2})", text)
+    if m:
+        y1, mo1, d1, y2, mo2, d2 = (int(x) for x in m.groups())
+        out["접수시작일"] = f"{2000 + y1:04d}-{mo1:02d}-{d1:02d}"
+        out["마감일"] = f"{2000 + y2:04d}-{mo2:02d}-{d2:02d}"
+    return out
+
+
+def hug_types_from_text(text: str) -> list[str]:
+    """공고문 첫머리의 매입 주택유형 목록을 뽑는다.
+
+    예: "HUG가 다세대·연립·오피스텔(주거용)·아파트를 매입하여"
+    → [다세대주택, 연립주택, 오피스텔, 아파트] (표기 정규화).
+    아파트가 없는 회차는 이 목록에도 아파트가 없어야 제외된다.
+    """
+    m = re.search(r"HUG가\s*([가-힣·\(\)\s]+?)(?:를|을)\s*매입", text)
+    if not m:
+        return []
+    raw = m.group(1)
+    found = []
+    for kw, norm in (("아파트", "아파트"), ("다세대", "다세대주택"),
+                     ("연립", "연립주택"), ("오피스텔", "오피스텔"),
+                     ("다가구", "다가구주택"), ("단독", "단독주택"),
+                     ("빌라", "빌라")):
+        if kw in raw and norm not in found:
+            found.append(norm)
+    return found
+
+
+def _hug_houses(sido: str, order: str) -> list[list[str]]:
+    """주택 목록 조회 1페이지(10건). order 01=낮은가격순, 02=높은가격순."""
+    page = fetch_post(HUG_APPLY, {
+        "view_Count": "Y", "CMB_SIDO": sido, "sbGugun": "ALL",
+        "BJAMT": "ALL", "BJAREA": "ALL", "BJORDER": order,
+    }, referer=HUG_APPLY, encoding="euc-kr")
+    # 번호, 공고일자, 청약 접수기간, 시도, 시군구, 주소, 주택유형,
+    # 매입유형, 전용면적, 임대보증금액, 신청자수
+    return [c for _, c in table_rows(page)
+            if len(c) >= 11 and c[0].isdigit()]
+
+
+def crawl_hug() -> list[dict]:
+    page = fetch(HUG_NOTICE_LIST)
+    target = None
+    # 목록 행에 </tr>가 없어 table_rows로 못 읽는다. 링크에서 직접 뽑는다.
+    for article_id, title, posted in re.findall(
+            r'articleId=(\d+)\s*"[^>]*>([^<]+)</a>\s*</td>\s*'
+            r'<td class="data">([\d-]+)</td>', page):
+        title = clean(title)
+        if ("든든전세주택" in title and "입주자모집공고" in title
+                and "경쟁률" not in title):
+            target = (title, posted, article_id)
+            break  # 목록은 최신순 — 가장 최근 회차만 본다
+    if not target:
+        return []
+    _, posted, article_id = target
+    detail = fetch(f"{HUG_NOTICE_LIST}?mode=S&currentPage=1"
+                   f"&articleId={article_id}")
+    info = parse_hug_notice(page_text(detail))
+    counts = {r: info["호수"].get(r, 0) for r in ("서울", "경기")}
+    deadline = parse_date(info["마감일"])
+    if not info["회차"] or not any(counts.values()):
+        return []
+    if deadline and deadline < TODAY:
+        return []  # 접수 마감된 회차는 내리지 않는다
+
+    # 주택유형 구성: 공고문 PDF의 매입 유형 목록 + 주택 목록 표본.
+    # 예외 없이 기존 필터(is_non_apartment_only)를 적용하므로 유형에
+    # 아파트가 없으면 collect()에서 제외된다.
+    types: list[str] = []
+    deposits: dict[str, tuple[int, int]] = {}
+    for region, sido in (("서울", "01"), ("경기", "07")):
+        if not counts[region]:
+            continue
+        lows = _hug_houses(sido, "01")
+        time.sleep(0.3)
+        highs = _hug_houses(sido, "02")
+        time.sleep(0.3)
+        for row in lows + highs:
+            if row[6] and row[6] not in types:
+                types.append(row[6])
+        lo = _won(lows[0][9]) if lows else None
+        hi = _won(highs[0][9]) if highs else None
+        if lo and hi:
+            deposits[region] = (lo, hi)
+    try:
+        apply_page = fetch(HUG_APPLY)
+        m = re.search(r'href="([^"]*jeonse_notice_[^"]*\.pdf)"', apply_page)
+        if m:
+            pdf_url = urllib.parse.urljoin(HUG_APPLY, m.group(1))
+            text = _pdf_text(fetch_bytes(pdf_url, referer=HUG_APPLY))
+            for t in hug_types_from_text(text):
+                if t not in types:
+                    types.append(t)
+    except Exception as e:  # PDF를 못 읽어도 주택 목록 표본으로 판정
+        print(f"[경고] HUG 공고문 PDF 확인 실패: {e}", file=sys.stderr)
+
+    kind = "든든전세주택" + ("·" + "·".join(types) if types else "")
+    region = "·".join(r for r in ("서울", "경기") if counts[r])
+    start = info["접수시작일"]
+    status = ("접수중" if parse_date(start) and parse_date(start) <= TODAY
+              else "공고중")
+    title = (f"든든전세주택 제{info['회차']}차 입주자모집공고 "
+             f"({'·'.join(f'{r} {counts[r]}호' for r in ('서울', '경기') if counts[r])})")
+    n = notice("HUG", kind, title, region, start or posted,
+               info["마감일"], status, HUG_APPLY, start=start)
+    n["평형"] = " · ".join(f"{r} {counts[r]}호"
+                           for r in ("서울", "경기") if counts[r])
+    price_parts = [f"{r} 보증금 {fmt_won(lo)}~{fmt_won(hi)}"
+                   for r, (lo, hi) in deposits.items()]
+    n["가격"] = (" / ".join(price_parts) + " (시세 90% 이하)"
+                 if price_parts else "보증금 시세 90% 이하")
+    n["상세"] = [{"주택형": r, "전용면적": "",
+                  "가격": f"보증금 {fmt_won(lo)}~{fmt_won(hi)}"}
+                 for r, (lo, hi) in deposits.items()]
+    return [n]
+
+
 SOURCE_DIAG: dict[str, str] = {}
 # 소스가 부분적으로만 성공했을 때 collect()가 상태 표기에 반영한다.
 SOURCE_PARTIAL: dict[str, dict] = {}
@@ -2109,6 +2317,7 @@ SOURCES = [
     ("SH", crawl_sh),
     ("청약홈", crawl_applyhome),
     ("마이홈", crawl_myhome),
+    ("HUG", crawl_hug),
 ]
 
 

@@ -96,11 +96,12 @@ function render() {
   const q = document.getElementById("f-q").value.trim();
   const list = notices.filter(n =>
     (!org || n["기관"] === org) &&
-    (!region || n["지역"] === region) &&
+    (!region || (n["지역"] || "").includes(region)) &&
     (!kind || n["유형"] === kind) &&
     (!q || n["공고명"].includes(q)));
   document.getElementById("rows").innerHTML = list.map(n => {
-    const left = daysLeft(n["마감일"]);
+    const startLeft = daysLeft(n["접수시작일"]);
+    const endLeft = daysLeft(n["마감일"]);
     const short = d => d && d.length >= 10 ? d.slice(5) : d;
     const period = n["접수시작일"] && n["마감일"] &&
         n["접수시작일"] !== n["마감일"]
@@ -110,10 +111,19 @@ function render() {
       : n["마감일"] ? esc(n["마감일"])
       : n["접수시작일"] ? "접수 " + esc(short(n["접수시작일"])) + "~"
       : "-";
-    const dl = period + (left !== null && left >= 0 && left <= 3
-          ? ' <span class="soon">마감 임박 D-' + left + "</span>"
-          : left !== null && left >= 0 && n["마감일"]
-            ? " (D-" + left + ")" : "");
+    // D-day는 접수 시작일 기준: 시작 전이면 시작까지 D-n,
+    // 접수 중이면 "접수중", 시작일을 모르면 마감 D-n으로 표시한다.
+    const dday = startLeft !== null && startLeft > 0
+          ? ' <span class="' + (startLeft <= 3 ? "soon" : "") +
+            '">접수 시작 D-' + startLeft + "</span>"
+          : startLeft !== null && startLeft <= 0 &&
+            (endLeft === null || endLeft >= 0)
+            ? ' <span class="soon">접수중</span>'
+            : endLeft !== null && endLeft < 0
+              ? " (마감됨)"
+              : endLeft !== null && endLeft >= 0
+                ? " (마감 D-" + endLeft + ")" : "";
+    const dl = period + dday;
     const units = n["상세"] || [];
     const detailBody = units.length
       ? "<table><tr><th>주택형</th><th>전용면적</th><th>가격</th></tr>" +
