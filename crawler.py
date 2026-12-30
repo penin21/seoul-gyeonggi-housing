@@ -2386,6 +2386,27 @@ def _dedupe_cross_source(notices: list[dict]) -> list[dict]:
     return kept
 
 
+def notice_sort_key(n: dict, today: date | None = None) -> tuple:
+    """공고 정렬 키: 접수중(마감 빠른 순) → 접수 시작 전(시작 빠른 순)
+    → 시작일 모름(마감 빠른 순) → 마감 지남."""
+    today = today or TODAY
+    start = parse_date(n.get("접수시작일", ""))
+    end = parse_date(n.get("마감일", ""))
+    posted = n.get("게시일", "")
+    if end is not None and end < today:
+        return (3, end.isoformat(), "", posted)
+    if start is not None and start <= today:
+        return (0, end.isoformat() if end else "9999-12-31", "", posted)
+    if start is not None:  # 접수 시작 전
+        return (1, start.isoformat(),
+                end.isoformat() if end else "9999-12-31", posted)
+    return (2, end.isoformat() if end else "9999-12-31", "", posted)
+
+
+def sort_notices(notices: list[dict], today: date | None = None) -> None:
+    notices.sort(key=lambda n: notice_sort_key(n, today))
+
+
 def collect() -> tuple[list[dict], list[dict]]:
     notices, report = [], []
     seen = set()
@@ -2439,7 +2460,7 @@ def collect() -> tuple[list[dict], list[dict]]:
     notices = _dedupe_cross_source(_drop_superseded(notices))
     for n in notices:
         n.setdefault("접수시작일", "")
-    notices.sort(key=lambda n: (n["마감일"] or "9999", n["게시일"]))
+    sort_notices(notices)
     started = time.time()
     try:
         stats = enrich_from_attachments(notices)
@@ -2480,6 +2501,8 @@ def collect() -> tuple[list[dict], list[dict]]:
             n.pop("_첨부", None)
             n.pop("_주택유형판정", None)
             n.pop("_계층판정", None)
+    # 공고문 파싱으로 접수시작일이 채워졌을 수 있어 최종 순서로 다시 정렬
+    sort_notices(notices)
     return notices, report
 
 

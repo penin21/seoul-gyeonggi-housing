@@ -85,6 +85,24 @@ function daysLeft(deadline) {
   if (isNaN(d)) return null;
   return Math.round((d - today) / 86400000);
 }
+// 정렬: 접수중(마감 빠른 순) → 접수 시작 전(시작 빠른 순)
+// → 시작일 모름(마감 빠른 순) → 마감 지남
+function sortKey(n) {
+  const s = daysLeft(n["접수시작일"]);
+  const e = daysLeft(n["마감일"]);
+  const end = n["마감일"] || "9999-12-31";
+  if (e !== null && e < 0) return [3, end, ""];
+  if (s !== null && s <= 0) return [0, end, ""];
+  if (s !== null) return [1, n["접수시작일"], end];
+  return [2, end, ""];
+}
+function byNoticeOrder(a, b) {
+  const ka = sortKey(a), kb = sortKey(b);
+  for (let i = 0; i < ka.length; i++) {
+    if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
+  }
+  return (a["게시일"] || "").localeCompare(b["게시일"] || "");
+}
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g,
     c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -98,7 +116,7 @@ function render() {
     (!org || n["기관"] === org) &&
     (!region || (n["지역"] || "").includes(region)) &&
     (!kind || n["유형"] === kind) &&
-    (!q || n["공고명"].includes(q)));
+    (!q || n["공고명"].includes(q))).sort(byNoticeOrder);
   document.getElementById("rows").innerHTML = list.map(n => {
     const startLeft = daysLeft(n["접수시작일"]);
     const endLeft = daysLeft(n["마감일"]);
