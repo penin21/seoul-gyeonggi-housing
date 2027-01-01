@@ -1675,6 +1675,14 @@ SH_TYPES = [
 SH_BOARD = ("https://www.i-sh.co.kr/app/lay2/program/"
             "S48T1581C563/www/brd/m_247")
 _SH_SKIP = ("채용", "상가", "안내", "발표", "결과", "합격", "점검", "공개")
+# 공고및공지 게시판에는 일자리·상담 프로그램 같은 비주택 모집공고도
+# 올라온다(예: 2027년 매력일자리 홈코디 주거상담가 인큐베이팅).
+# 제목에 주택 공급을 뜻하는 말이 있는 글만 게시판에서 가져온다.
+_SH_HOUSING = ("주택", "임대", "전세", "분양", "기숙사", "안심주택")
+
+
+def _sh_board_is_housing(title: str) -> bool:
+    return any(k in title for k in _SH_HOUSING)
 
 
 def _sh_kind(title: str) -> str:
@@ -1759,6 +1767,8 @@ def crawl_sh() -> list[dict]:
                 if "모집" not in title or "공고" not in title:
                     continue
                 if any(k in title for k in _SH_SKIP):
+                    continue
+                if not _sh_board_is_housing(title):
                     continue
                 posted = norm_date(cells[3])
                 if not still_relevant(posted, "", keep_days=45):
